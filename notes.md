@@ -929,3 +929,91 @@ Package 0.2.4: **54,512 B**, SHA-256 `6509360807e1711a0bd2c2b77859f3489260608957
 the pin's bucket *fill* path keeps no write.
 
 Skills: superpowers/using-superpowers,systematic-debugging,test-driven-development,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Recut to pin 11cd443 (0.2.5, 2026-12-12)
+
+Re-cut from retired pin 0a875da91dbb0fdcb7ba8c42c11341aa229af51a to Horizon
+11cd4438f756aa5ed1fb90802dfde0cf7a9e38be (mixins unchanged
+e59da9094f0c2fdda6c627fe9eff22dec6a906f0). Dry-run first:
+ports/tools/repin-port.sh enderstorage --bump patch --print-diff showed only the
+version line (0.2.4 to 0.2.5) and the [native] horizon line moving; Cargo.toml
+version bumped to 0.2.5 to match (ironjetpacks precedent). src/runtime.rs is
+byte-identical before, after and inside the package: SHA-256
+5957223e88a28a2bba68e4beb88a7b997e1491f8217c22b6b1db76681412498c. No Rust source
+changed; the unchanged glue compiled against the 11cd443 SDK.
+
+Package 0.2.5: 54,569 B, SHA-256
+65e3491ad9d772464382fe5c4834d291e68e6e8bee6d553f4f3df549cdedf046, 22 entries, no
+packed Cargo.lock, built twice byte-identical (rm -f Cargo.lock before each
+build). Ladder, all in BUILD_LOCAL=1 scoped build-slot leases (far box has no
+copy of this port, per this port AGENTS.md) wrapping bash -c with a cd into
+ports/enderstorage, never --target-dir, CARGO_INCREMENTAL=0: unit 50 passed
+(sdk-test.log), cargo fmt --check exit 0, clippy --all-targets --offline
+-D warnings exit 0, cargo horizon-mod check exit 0 with HORIZON_SDK_BASE scoped
+to that command only (check.log, check-json.log), fits --build
+11cd4438f756aa5ed1fb90802dfde0cf7a9e38be exit 0 likewise scoped (fits.log,
+11cd443 made for), verify-sdk-package.py 1/1, static dialect check exit 0.
+Evidence: ports/_shared/evidence/enderstorage/repin-11cd443/.
+
+In-game proof on the launcher-built game native-11cd443-ad499d5d72cf
+(launcher-game.sh build enderstorage in a scoped lease, BUILD_LOCAL=1):
+default e2e PASS + EXIT:0 (e2e-default.log) — same-frequency chests share 27
+slots (A and B both read 5 diamonds), blue frequency isolated, 27-slot menu
+opens, dye click sets red band and consumes one dye, re-colour commits to the
+old frequency, broken chest drops the blue frequency without spilling, a blue
+item places a chest on the emerald store, vanilla barrel never shares, bug 2
+tank placement keeps 4000 mB on both red tanks, bug 1 stack of eight empty
+buckets drains to 7 empty + 1 full with the white store at 3000 mB, vanilla
+cauldron differential takes the water bucket, both store files survive a
+relaunch. SELFTEST=1 ends FAIL + EXIT:1 (e2e-selftest.log, expected an empty
+container at 4,64,0; got 5 diamonds). Dialect leg PASS + EXIT:0
+(e2e-dialect.log: ender_chest crafting_shaped crafts 1 enderstorage:ender_chest,
+grid emptied, ender_pearl consumed; loot tables already n/a) and SELFTEST FAIL +
+EXIT:1 (e2e-dialect-selftest.log). New unmodded control tools/e2e-control.sh
+PASS + EXIT:0 (e2e-control.log: Unknown block type enderstorage:ender_chest and
+enderstorage:ender_tank, blocks stay minecraft:air, give reply unknown item,
+inventory chests 0) and SELFTEST FAIL + EXIT:1 (e2e-control-selftest.log).
+Vision: none — headless/offscreen runs, no screenshot taken, no visual claim.
+
+Tank fill by full bucket, re-derived at 11cd443 (not assumed): still absent.
+The default leg asserts the recorded gap behaviour verbatim — a water bucket at
+the white tank is consumed (bucket +1, water_bucket -1), all three tanks read
+empty 0 mB, and nothing is poured (beside the tank: minecraft:air); filling is
+stocked through the block entity compound for the shared-fluid legs. If a
+future pin keeps the fluid write, this leg must be rewritten to assert
+minecraft:water 1000 mB on both tanks of the channel, then a bucket drained
+back.
+
+Gaps staying open verbatim: pouch deferred; personal (owned) frequencies
+deferred; no sub-hit (one dye click sets the next band); crafting does not
+carry the colours (faithful grid crafting); no custom renderer/lid and no tank
+input-output dial or redstone control (tank renders as cauldron template);
+frequency not in the menu title; store size fixed at 27 and no config file; a
+crash can lose up to one second of store changes (debounced write); tank fill
+by a full bucket is blocked by the pin gap above. Nothing was published in this
+slice.
+
+Changelog (0.2.5): Re-cut to Horizon 11cd443 (mixins e59da90 unchanged) for
+26.3. Same behaviour as 0.2.4 with src/runtime.rs byte-identical; the frequency
+chest and tank legs, the bucket stack and tank placement repairs, and the 26.3
+dialect recipe and loot shapes are re-proved in game on the launcher-built
+11cd443 game, with unmodded, SELFTEST and dialect counterfactuals. Tank fill by
+a full bucket remains a recorded pin gap at this pin (the bucket never pours
+and the tank stays empty).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+## Next slice
+
+Pouch (notes gap 2, verbatim: "Pouch deferred. A pouch opens the same inventory
+from an item; a mod item cannot open a block container menu, so it needs a
+server-built menu (native_open_menu + full menu_clicked handling) — the
+akashictome precedent, but a real container click model."). Fits the machines
+tier (same block-entity store and container surface as the chest). Gate first:
+re-grep the 11cd443 SDK api-source for open_menu, menu_clicked and
+item_container and stop as blocked(symbol) if any is missing. Proof assertion:
+give the pouch, use it beside a frequency chest holding 5 diamonds, and assert
+the server-built menu lists those 5 diamonds on the white/white/white
+frequency, a deposit through the pouch menu reads back in the chest at the same
+frequency, a blue-frequency pouch shows the blue store (3 emeralds) and not the
+diamonds, and the unmodded control refuses the pouch id.

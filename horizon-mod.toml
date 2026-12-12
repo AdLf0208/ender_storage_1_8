@@ -1,6 +1,6 @@
 id = "enderstorage"
 name = "EnderStorage"
-version = "0.2.4"
+version = "0.2.5"
 description = """A port of EnderStorage for Horizon: ender chests and ender tanks linked by a three-colour
 frequency (left / middle / right wool colours, 4096 combinations). Every chest with the same frequency
 shows the same 27 slots in any dimension, and every tank with the same frequency shares one 16-bucket
@@ -26,5 +26,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
