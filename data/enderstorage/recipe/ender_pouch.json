@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "BLB",
+    "LPL",
+    "BWB"
+  ],
+  "key": {
+    "B": "minecraft:blaze_powder",
+    "L": "minecraft:leather",
+    "P": "minecraft:ender_pearl",
+    "W": "#minecraft:wool"
+  },
+  "result": {
+    "id": "enderstorage:ender_pouch",
+    "count": 1
+  }
+}

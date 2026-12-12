@@ -129,4 +129,15 @@ impl Hooks for Mod {
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         support::server_stopping(host, _event);
     }
+
+    /// A click in a menu a mod opened: execute it in this mod's pouch menu
+    /// (the pin's menus move nothing themselves).
+    fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClickedEvent) {
+        support::on_menu_clicked(host, event);
+    }
+
+    /// A pouch menu closed: forget its window.
+    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
+        support::on_menu_closed(host, event);
+    }
 }

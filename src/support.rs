@@ -25,14 +25,16 @@ use mod_api::{
     BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTicksEvent, BlockPart,
     BlockState, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component,
     Compound, FLUIDS, Flow, FluidIdentity, FluidResource, FluidStack, GameMode, Hand, Host,
-    HostSide, HostTransaction, Identifier, InteractionResult, ItemKey, ItemStack, LevelRef,
+    HostSide, HostTransaction, Identifier, InteractionResult, ItemKey, ItemPlace, ItemResource,
+    ItemStack, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking,
     ModContainer, ModFluidTanks, PlayerRef, Registrar, RunModCommandEvent, ServerHost,
     ServerTickEvent, ServerTickPhase, Tag, Text, Transaction, WorldLifecycleEvent, WorldPhase,
 };
 
 use crate::runtime::{
-    BUCKET, Band, Colour, Frequency, SLOTS, Slot, Store, TANK_CAPACITY, Tank, TankStore,
-    bucket_swap, commit, commit_tank, may_read, switch, switch_tank, sync, sync_tank, tank_write,
+    BUCKET, Band, Colour, Frequency, PouchMove, SLOTS, Slot, StackShape, Store, TANK_CAPACITY,
+    Tank, TankStore, bucket_swap, commit, commit_tank, gather_amounts, may_read,
+    outside_throw_amount, pouch_click, switch, switch_tank, sync, sync_tank, tank_write,
 };
 
 /// The chest block and its item; the tank block and its item (each pair shares one id).
@@ -40,6 +42,9 @@ const BLOCK: &str = "enderstorage:ender_chest";
 const ITEM: &str = "enderstorage:ender_chest";
 const TANK: &str = "enderstorage:ender_tank";
 const TANK_ITEM: &str = "enderstorage:ender_tank";
+/// The pouch item: one per player (`stacksTo(1)` upstream), carrying the same
+/// frequency component as the chest and tank items.
+const POUCH: &str = "enderstorage:ender_pouch";
 /// `Inventory`'s off-hand slot (`player_inventory_slots`' numbers).
 const OFF_HAND: u32 = 40;
 
@@ -249,6 +254,14 @@ fn write_stack_frequency(stack: &mut ItemStack, frequency: Frequency) -> bool {
 /// How many sibling chests one access aligns.
 const SYNC_MIRRORS_PER_ACCESS: usize = 16;
 
+/// One open pouch menu: the frequency it shows, and the slots it last
+/// committed to that frequency's store (its merge snapshot).
+#[derive(Clone, Debug)]
+struct PouchMenu {
+    frequency: Frequency,
+    snapshot: Vec<Option<StoredItem>>,
+}
+
 /// One loaded chest of a frequency: where it is, and the server tick it last ticked in.
 #[derive(Clone, Debug)]
 struct Mirror {
@@ -289,7 +302,7 @@ fn push_access(host: &mut dyn ServerHost, pos: mod_api::BlockPos) {
     let frequency = be_frequency(&mut data);
     let uid = be_uid(&mut data);
     let current = stored_slots(&*host, &read_slots(&*host, entity));
-    let seats: Vec<(u64, String, [i32; 3])> = {
+    {
         let mut guard = core();
         let Some(state) = guard.as_mut() else {
             return;
@@ -300,15 +313,28 @@ fn push_access(host: &mut dyn ServerHost, pos: mod_api::BlockPos) {
             state.dirty = true;
         }
         state.snapshots.insert(uid, state.store.slots(frequency));
-        let limit = SYNC_MIRRORS_PER_ACCESS;
+    }
+    publish_store(host, frequency, Some(uid));
+}
+
+/// Write the store's slots for `frequency` into every registered loaded chest
+/// of that frequency (except `except`, the chest the change came from), and
+/// move those chests' snapshots with them. Shared by a chest access and by a
+/// pouch-menu commit, so a pouch deposit reads back in a chest at once.
+fn publish_store(host: &mut dyn ServerHost, frequency: Frequency, except: Option<u64>) {
+    let seats: Vec<(u64, String, [i32; 3])> = {
+        let guard = core();
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
         state
             .mirrors
             .get(&frequency)
             .map(|mirrors| {
                 mirrors
                     .iter()
-                    .filter(|(other, _)| **other != uid)
-                    .take(limit)
+                    .filter(|(other, _)| Some(**other) != except)
+                    .take(SYNC_MIRRORS_PER_ACCESS)
                     .map(|(id, mirror)| (*id, mirror.dimension.clone(), mirror.pos))
                     .collect()
             })
@@ -398,6 +424,10 @@ struct Core {
     mirrors: BTreeMap<Frequency, BTreeMap<u64, Mirror>>,
     /// The frequency of a chest that just broke, for its item's drop.
     broken: HashMap<(String, [i32; 3]), Frequency>,
+    /// Open pouch menus by `(player uuid, window)`: the frequency they show and
+    /// the menu's last committed slots (the snapshot its next commit merges
+    /// against, as a chest's tick does).
+    pouches: HashMap<(u128, i32), PouchMenu>,
     dirty: bool,
     tanks_dirty: bool,
     ticks: u64,
@@ -415,6 +445,7 @@ impl Default for Core {
             pending: Vec::new(),
             mirrors: BTreeMap::new(),
             broken: HashMap::new(),
+            pouches: HashMap::new(),
             dirty: false,
             tanks_dirty: false,
             ticks: 0,
@@ -638,6 +669,7 @@ fn ensure_world(host: &mut dyn ServerHost) {
     state.tank_snapshots.clear();
     state.pending.clear();
     state.broken.clear();
+    state.pouches.clear();
     state.dirty = false;
     state.tanks_dirty = false;
     state.ticks = 0;
@@ -664,6 +696,7 @@ fn close_world(save: bool) {
         state.tank_snapshots.clear();
         state.pending.clear();
         state.broken.clear();
+        state.pouches.clear();
         state.dirty = false;
         state.tanks_dirty = false;
     }
@@ -700,6 +733,8 @@ pub fn declare(r: &mut dyn Registrar) {
     r.item_part(chest_item, Placed);
     let tank_item = r.item_key(TANK_ITEM);
     r.item_part(tank_item, Placed);
+    let pouch_item = r.item_key(POUCH);
+    r.item_part(pouch_item, Pouch);
 }
 
 /// 27 slots reachable from every side, shown as the vanilla 9x3 menu.
@@ -809,6 +844,88 @@ impl BlockEntityPart for TankEntity {
     }
 }
 
+/// The pouch's item Part: upstream `ItemEnderPouch.use` (open its frequency's
+/// inventory, unless sneaking) and `onItemUseFirst` (sneak-use on an ender
+/// chest binds the pouch to that chest's frequency). Owned frequencies are
+/// the recorded gap 3; a pouch here carries colours only.
+pub struct Pouch;
+
+#[mod_api::horizon_part]
+impl mod_api::ItemPart for Pouch {
+    fn use_item(
+        &self,
+        host: HostSide,
+        event: &mut mod_api::UseItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(server) = host else {
+            return None;
+        };
+        let player = server.player(event.player)?;
+        if player.is_secondary_use_active(&*server).unwrap_or(false) {
+            return None;
+        }
+        ensure_world(server);
+        let frequency = stack_frequency(event.stack).unwrap_or(Frequency::DEFAULT);
+        let slots = {
+            let guard = core();
+            guard
+                .as_ref()
+                .map(|state| state.store.slots(frequency))
+                .unwrap_or_default()
+        };
+        let items = stacks(&*server, &slots);
+        let window = server
+            .open_menu(
+                event.player,
+                3,
+                Text::literal("Ender Pouch"),
+                items,
+                MenuReplace::CloseFirst,
+            )
+            .ok()
+            .flatten()?;
+        let mut guard = core();
+        if let Some(state) = guard.as_mut() {
+            state.pouches.insert(
+                (event.player, window),
+                PouchMenu {
+                    frequency,
+                    snapshot: slots,
+                },
+            );
+        }
+        Some(InteractionResult::Consume)
+    }
+
+    fn on_item_use_first(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::OnItemUseFirstEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let player = host.player(event.click.player)?;
+        if !player.is_secondary_use_active(&*host).unwrap_or(false) {
+            return None;
+        }
+        let level = host.level(host.dimension())?;
+        let pos = event.click.pos;
+        let here = level
+            .block_state(&*host, pos)
+            .and_then(|state| block_kind(&*host, state));
+        if here != Some(Kind::Chest) {
+            return None;
+        }
+        let entity = our_entity(&*host, level, pos, BLOCK)?;
+        let data = entity.data(&*host)?;
+        let frequency = read_frequency(&data);
+        let (slot, mut stack) = holding_stack(host, player, POUCH)?;
+        if !write_stack_frequency(&mut stack, frequency) {
+            return None;
+        }
+        player.set_inventory_slot(host, slot, Some(stack)).ok()?;
+        Some(InteractionResult::Success)
+    }
+}
+
 /// The chest's and the tank's item Part: a placed block takes the item's frequency.
 pub struct Placed;
 
@@ -820,6 +937,469 @@ impl mod_api::ItemPart for Placed {
         event: &mut mod_api::OnBlockPlacedByEvent<'_>,
     ) {
         block_placed(host, event);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The pouch menu: open on use, clicks executed by the mod
+// ---------------------------------------------------------------------------
+
+/// The shape of a stack for the click plan (`runtime::pouch_click`).
+fn shape_of(host: &dyn Host, stack: &Option<ItemStack>) -> Option<StackShape> {
+    stack.as_ref().map(|stack| StackShape {
+        item: stack.item().id(host),
+        count: stack.count(),
+    })
+}
+
+/// Move up to `amount` of the source's resource from `from` to `to`, inside
+/// `tx`; how much moved. What does not fit goes back to the source.
+fn move_between(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    from: &ItemPlace,
+    to: &ItemPlace,
+    amount: u32,
+) -> u32 {
+    if amount == 0 {
+        return 0;
+    }
+    let Some(resource) = from.resource(host) else {
+        return 0;
+    };
+    let got = from.extract(host, tx, &resource, amount);
+    if got == 0 {
+        return 0;
+    }
+    let went = to.insert(host, tx, &resource, got);
+    if went < got {
+        let _ = from.insert(host, tx, &resource, got - went);
+    }
+    went
+}
+
+/// Exchange two places' stacks inside `tx`; how much of the second place's
+/// stack landed in the first.
+fn swap_between(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    first: &ItemPlace,
+    second: &ItemPlace,
+) -> u32 {
+    let Some(second_resource) = second.resource(host) else {
+        // The second place is empty: this is a plain move of what it faces.
+        return move_between(host, tx, first, second, u32::MAX);
+    };
+    let from_second = second.extract(host, tx, &second_resource, u32::MAX);
+    if from_second == 0 {
+        return 0;
+    }
+    let first_resource = first.resource(host);
+    let from_first = match &first_resource {
+        Some(resource) => first.extract(host, tx, resource, u32::MAX),
+        None => 0,
+    };
+    let mut back = 0;
+    if let Some(resource) = &first_resource {
+        back = second.insert(host, tx, resource, from_first);
+    }
+    let into_first = first.insert(host, tx, &second_resource, from_second);
+    if back < from_first
+        && let Some(resource) = &first_resource
+    {
+        let _ = first.insert(host, tx, resource, from_first - back);
+    }
+    into_first
+}
+
+/// Run one pouch-menu move in a transaction; whether anything moved.
+fn run_move(
+    host: &mut dyn ServerHost,
+    f: impl FnOnce(&mut dyn ServerHost, &Transaction) -> u32,
+) -> bool {
+    host.transaction(|host, tx| Ok::<u32, ()>(f(host, tx)))
+        .is_ok_and(|amount| amount > 0)
+}
+
+/// Commit an open pouch menu's slots to its frequency's store (the same
+/// per-slot delta merge a chest tick uses), then publish the store into the
+/// loaded chests of the frequency, so a deposit made through the pouch reads
+/// back in a chest at once.
+fn commit_pouch_menu(host: &mut dyn ServerHost, uuid: u128, window: i32) {
+    let record = {
+        let guard = core();
+        guard
+            .as_ref()
+            .and_then(|state| state.pouches.get(&(uuid, window)).cloned())
+    };
+    let Some(record) = record else {
+        return;
+    };
+    let Some(menu) = host.menu(uuid, window) else {
+        return;
+    };
+    let items: Vec<Option<ItemStack>> = (0..SLOTS)
+        .map(|slot| menu.slot(&*host, slot).flatten())
+        .collect();
+    let current = stored_slots(&*host, &items);
+    {
+        let mut guard = core();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if commit(
+            &current,
+            Some(&record.snapshot),
+            &mut state.store,
+            record.frequency,
+        ) {
+            state.dirty = true;
+        }
+        let stored = state.store.slots(record.frequency);
+        if let Some(open) = state.pouches.get_mut(&(uuid, window)) {
+            open.snapshot = stored;
+        }
+    }
+    publish_store(host, record.frequency, None);
+}
+
+/// A click in a pouch menu (`menu_clicked` moves nothing itself): execute the
+/// vanilla click between the menu's slots, the player's inventory slots and
+/// the cursor, then commit the touched menu to the frequency store. Clicks in
+/// any other menu, and quick-craft drags, do nothing (recorded gap).
+pub fn on_menu_clicked(host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
+    let uuid = event.uuid;
+    let window = event.window;
+    let record = {
+        let guard = core();
+        guard
+            .as_ref()
+            .and_then(|state| state.pouches.get(&(uuid, window)).cloned())
+    };
+    let Some(record) = record else {
+        return;
+    };
+    let _ = record;
+    let Some(menu) = host.menu(uuid, window) else {
+        return;
+    };
+    let cursor_place = menu.cursor();
+    let carried = menu.carried(&*host).flatten();
+    // A click outside the menu throws part of the cursor into the world.
+    if event.slot < 0 {
+        if event.mode == 0
+            && let Some(stack) = carried.clone()
+        {
+            let amount = outside_throw_amount(stack.count(), event.button == 1);
+            throw_amount(host, uuid, &cursor_place, &stack, amount);
+        }
+        return;
+    }
+    let Ok(slot_idx) = usize::try_from(event.slot) else {
+        return;
+    };
+    let in_menu = matches!(
+        menu.slot_backing(&*host, slot_idx),
+        Some(MenuSlotBacking::Native(index)) if index < SLOTS
+    );
+    let in_player = matches!(
+        menu.slot_backing(&*host, slot_idx),
+        Some(MenuSlotBacking::Player(_))
+    );
+    if !in_menu && !in_player {
+        return;
+    }
+    let slot_place = ItemPlace::MenuSlot {
+        menu,
+        slot: slot_idx,
+    };
+    let slot_stack = menu.slot(&*host, slot_idx).flatten();
+    let slot_shape = shape_of(&*host, &slot_stack);
+    let cursor_shape = shape_of(&*host, &carried);
+    let max_stack = match (&slot_stack, &carried) {
+        (Some(stack), _) => host.max_stack_size(stack.item()).unwrap_or(64),
+        (None, Some(stack)) => host.max_stack_size(stack.item()).unwrap_or(64),
+        (None, None) => 64,
+    };
+    let creative = host
+        .player(uuid)
+        .and_then(|player| player.is_creative(&*host))
+        .unwrap_or(false);
+    let plan = pouch_click(
+        slot_shape.as_ref(),
+        cursor_shape.as_ref(),
+        event.button == 1,
+        event.mode,
+        creative,
+        max_stack,
+    );
+    let mut touched_menu = false;
+    match plan {
+        PouchMove::Nothing => {}
+        PouchMove::Take { amount } => {
+            touched_menu = in_menu;
+            let _ = run_move(host, |host, tx| {
+                move_between(host, tx, &slot_place, &cursor_place, amount)
+            });
+        }
+        PouchMove::Place { amount } => {
+            touched_menu = in_menu;
+            let _ = run_move(host, |host, tx| {
+                move_between(host, tx, &cursor_place, &slot_place, amount)
+            });
+        }
+        PouchMove::Swap => {
+            touched_menu = in_menu;
+            if event.mode == 2 {
+                // Number-key swap with the hotbar slot (or off hand) named by
+                // the button.
+                if let Ok(wanted) = usize::try_from(event.button)
+                    && let Some(other) = player_slot_place(&*host, menu, wanted)
+                {
+                    touched_menu = in_menu || slot_is_menu_place(&*host, menu, &other);
+                    let _ = run_move(host, |host, tx| swap_between(host, tx, &slot_place, &other));
+                }
+            } else {
+                let _ = run_move(host, |host, tx| {
+                    swap_between(host, tx, &cursor_place, &slot_place)
+                });
+            }
+        }
+        PouchMove::QuickMove => {
+            touched_menu = true;
+            if in_menu {
+                quick_move_to_player(host, menu, slot_idx, &slot_place, max_stack);
+            } else {
+                quick_move_to_menu(host, menu, slot_idx, &slot_place, max_stack);
+            }
+        }
+        PouchMove::Throw { amount } => {
+            if let Some(stack) = slot_stack.clone() {
+                touched_menu = in_menu;
+                throw_amount(host, uuid, &slot_place, &stack, amount);
+                if in_menu {
+                    // The menu slot changed through its place; refresh it from
+                    // the commit below by re-reading the menu's slots.
+                }
+            }
+        }
+        PouchMove::Clone { amount } => {
+            if let Some(stack) = slot_stack.clone() {
+                let resource = ItemResource::of(&stack);
+                let _ = run_move(host, |host, tx| {
+                    cursor_place.insert(host, tx, &resource, amount)
+                });
+            }
+        }
+        PouchMove::Gather => {
+            touched_menu = in_menu;
+            gather_to_cursor(host, menu, &carried, &slot_stack, max_stack);
+        }
+    }
+    if touched_menu {
+        commit_pouch_menu(host, uuid, window);
+    }
+}
+
+/// The menu-slot index whose backing is the player's inventory slot `wanted`.
+fn player_slot_place(host: &dyn Host, menu: MenuRef, wanted: usize) -> Option<ItemPlace> {
+    for slot in 0..SLOTS + 36 {
+        if matches!(
+            menu.slot_backing(host, slot),
+            Some(MenuSlotBacking::Player(index)) if index == wanted
+        ) {
+            return Some(ItemPlace::MenuSlot { menu, slot });
+        }
+    }
+    None
+}
+
+/// Whether `place` is one of the menu's own slots.
+fn slot_is_menu_place(host: &dyn Host, menu: MenuRef, place: &ItemPlace) -> bool {
+    if let ItemPlace::MenuSlot {
+        menu: placed_menu,
+        slot,
+    } = place
+    {
+        return *placed_menu == menu
+            && matches!(
+                menu.slot_backing(host, *slot),
+                Some(MenuSlotBacking::Native(index)) if index < SLOTS
+            );
+    }
+    false
+}
+
+/// Quick-move targets for a stack of `item` moving into `range`: matching
+/// stacks first (up to their room), then the first empty slot. `shapes` are
+/// the slots' current shapes, in the same order.
+fn quick_targets(
+    item: &str,
+    count: u32,
+    max_stack: u32,
+    range: std::ops::Range<usize>,
+    shapes: &[Option<StackShape>],
+) -> Vec<(usize, u32)> {
+    let mut left = count;
+    let mut targets = Vec::new();
+    for index in range.clone() {
+        if left == 0 {
+            break;
+        }
+        if let Some(shape) = &shapes[index]
+            && shape.item == item
+        {
+            let room = max_stack.saturating_sub(shape.count).min(left);
+            if room > 0 {
+                targets.push((index, room));
+                left -= room;
+            }
+        }
+    }
+    if left > 0 {
+        for index in range {
+            if shapes[index].is_none() {
+                targets.push((index, left.min(max_stack)));
+                break;
+            }
+        }
+    }
+    targets
+}
+
+/// Shift-click on a menu slot: its stack moves into the player's inventory.
+fn quick_move_to_player(
+    host: &mut dyn ServerHost,
+    menu: MenuRef,
+    slot_idx: usize,
+    slot_place: &ItemPlace,
+    max_stack: u32,
+) {
+    let Some(stack) = slot_place.stack(&mut *host) else {
+        return;
+    };
+    let item = stack.item().id(&*host);
+    let shapes: Vec<Option<StackShape>> = (0..SLOTS + 36)
+        .map(|slot| shape_of(&*host, &menu.slot(&*host, slot).flatten()))
+        .collect();
+    let targets = quick_targets(&item, stack.count(), max_stack, SLOTS..SLOTS + 36, &shapes);
+    for (index, amount) in targets {
+        let target = ItemPlace::MenuSlot { menu, slot: index };
+        let _ = run_move(host, |host, tx| {
+            move_between(host, tx, slot_place, &target, amount)
+        });
+        if slot_place.stack(&mut *host).is_none() {
+            break;
+        }
+    }
+    let _ = slot_idx;
+}
+
+/// Shift-click on an inventory slot: its stack deposits into the menu (and
+/// from there into the frequency's store, by the caller's commit).
+fn quick_move_to_menu(
+    host: &mut dyn ServerHost,
+    menu: MenuRef,
+    _slot_idx: usize,
+    slot_place: &ItemPlace,
+    max_stack: u32,
+) {
+    let Some(stack) = slot_place.stack(&mut *host) else {
+        return;
+    };
+    let item = stack.item().id(&*host);
+    let shapes: Vec<Option<StackShape>> = (0..SLOTS + 36)
+        .map(|slot| shape_of(&*host, &menu.slot(&*host, slot).flatten()))
+        .collect();
+    let targets = quick_targets(&item, stack.count(), max_stack, 0..SLOTS, &shapes);
+    for (index, amount) in targets {
+        let target = ItemPlace::MenuSlot { menu, slot: index };
+        let _ = run_move(host, |host, tx| {
+            move_between(host, tx, slot_place, &target, amount)
+        });
+        if slot_place.stack(&mut *host).is_none() {
+            break;
+        }
+    }
+}
+
+/// Double-click gather: matching stacks from the whole menu move onto the
+/// cursor, in menu order, up to its room.
+fn gather_to_cursor(
+    host: &mut dyn ServerHost,
+    menu: MenuRef,
+    carried: &Option<ItemStack>,
+    slot_stack: &Option<ItemStack>,
+    max_stack: u32,
+) {
+    let Some(reference) = carried.as_ref().or(slot_stack.as_ref()) else {
+        return;
+    };
+    let item = reference.item().id(&*host);
+    let room = max_stack.saturating_sub(carried.as_ref().map_or(0, ItemStack::count));
+    let shapes: Vec<Option<StackShape>> = (0..SLOTS + 36)
+        .map(|slot| shape_of(&*host, &menu.slot(&*host, slot).flatten()))
+        .collect();
+    let cursor_place = menu.cursor();
+    for (index, amount) in gather_amounts(&item, room, &shapes).into_iter().enumerate() {
+        if amount == 0 {
+            continue;
+        }
+        let source = ItemPlace::MenuSlot { menu, slot: index };
+        let _ = run_move(host, |host, tx| {
+            move_between(host, tx, &source, &cursor_place, amount)
+        });
+    }
+}
+
+/// Take `amount` of `stack` out of `place` and throw it from the player's
+/// eyes; a refused toss puts it back. The caller commits the menu afterwards
+/// when the slot was one of its own.
+fn throw_amount(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    place: &ItemPlace,
+    stack: &ItemStack,
+    amount: u32,
+) {
+    if amount == 0 {
+        return;
+    }
+    let Some(player) = host.player(uuid) else {
+        return;
+    };
+    let mut thrown = stack.clone();
+    if thrown.set_count(amount).is_err() {
+        return;
+    }
+    let resource = ItemResource::of(stack);
+    let taken = host.transaction(|host, tx| {
+        if place.extract(host, tx, &resource, amount) == amount {
+            Ok::<(), ()>(())
+        } else {
+            Err(())
+        }
+    });
+    if taken.is_err() {
+        return;
+    }
+    if !matches!(player.drop_stack(host, thrown.clone(), true), Ok(None)) {
+        let _ = host.transaction(|host, tx| {
+            if place.insert(host, tx, &resource, amount) == amount {
+                Ok::<(), ()>(())
+            } else {
+                Err(())
+            }
+        });
+    }
+}
+
+/// The pouch menu closed: forget its window so a later menu that reuses the
+/// id is not mistaken for it.
+pub fn on_menu_closed(_host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
+    let mut guard = core();
+    if let Some(state) = guard.as_mut() {
+        state.pouches.remove(&(event.uuid, event.window));
     }
 }
 
@@ -1629,10 +2209,10 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                 return Flow::Cancel;
             };
             let id = stack.item().id(&*host);
-            if id != ITEM && id != TANK_ITEM {
+            if id != ITEM && id != TANK_ITEM && id != POUCH {
                 say(
                     host,
-                    "Hold an Ender Chest or Ender Tank to set its frequency.",
+                    "Hold an Ender Chest, Ender Tank or Ender Pouch to set its frequency.",
                 );
                 return Flow::Cancel;
             }

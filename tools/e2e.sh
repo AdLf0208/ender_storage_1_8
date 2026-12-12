@@ -289,6 +289,113 @@ has 12 64 0 minecraft:emerald 3
 has 12 64 0 minecraft:stick 0
 has 16 64 0 minecraft:emerald 0
 
+echo "== the pouch: use opens the same frequency store, deposit reads back in the chest =="
+# White pouch (the default) over chest A (0,64,0, white, 5 diamonds).
+ctl command "gamemode creative" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl give enderstorage:ender_pouch 1
+ctl wait 4
+ctl select enderstorage:ender_pouch
+ctl wait 4
+ctl inventory | jq -e '[.hotbar[] | select(.item == "enderstorage:ender_pouch")] | length == 1' >/dev/null \
+    || fail "the pouch did not reach the inventory: $(ctl inventory | jq -c '[.hotbar[] | select(.item == "enderstorage:ender_pouch")]')"
+# Aim at the sky: `ctl use-item` right-clicks the crosshair target, and the
+# previous legs left the crosshair on the blue chest at 12,64,0, whose own
+# menu (3 emeralds) opened instead of the pouch's use-in-air. Measured in
+# pouch/e2e-default.log first run: pouch screen showed emerald at slot 300.
+ctl command "execute in minecraft:the_end run tp @s 1.5 64 5.5 0 -90" >/dev/null
+ctl wait 4
+echo "  state before pouch use: $(ctl state | jq -c '{pos: .player.position, target}')"
+ctl use-item
+ctl wait 8
+state=$(ctl screen)
+echo "  pouch screen: $(jq -c '{screen, slots: [.slots[] | select(.slot >= 300 and .item != null)]}' <<<"$state")"
+jq -e '.screen == "container"' <<<"$state" >/dev/null \
+    || fail "the pouch did not open a container menu: $(jq -c '{screen,container}' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300)] | length == 27' <<<"$state" >/dev/null \
+    || fail "the pouch menu does not have 27 slots: $(jq -c '[.slots[] | select(.slot >= 300)] | length' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:diamond" and .count == 5)] | length == 1' <<<"$state" >/dev/null \
+    || fail "the pouch menu does not list the white store's 5 diamonds"
+# Deposit 3 gold ingots through the pouch menu (pick up on the cursor from the
+# inventory, place into the first empty menu slot), then read them back in A.
+ctl give minecraft:gold_ingot 3
+ctl wait 4
+gold_screen_slot=$(ctl screen | jq -r '[.slots[] | select(.slot < 300 and .item == "minecraft:gold_ingot")] | first | .slot // empty')
+[ -n "$gold_screen_slot" ] || fail "no gold ingots in the pouch menu's player inventory: $(ctl screen | jq -c '[.slots[] | select(.item != null)]')"
+empty_menu_slot=$(ctl screen | jq -r '[.slots[] | select(.slot >= 300 and .item == null)] | first | .slot // empty')
+[ -n "$empty_menu_slot" ] || fail "no empty slot in the pouch menu"
+ctl click-slot "$gold_screen_slot"
+ctl wait 4
+ctl click-slot "$empty_menu_slot"
+ctl wait 8
+state=$(ctl screen)
+echo "  pouch after deposit: $(jq -c '[.slots[] | select(.slot >= 300 and .item != null)]' <<<"$state")"
+jq -e --argjson slot "$empty_menu_slot" '[.slots[] | select(.slot == $slot and .item == "minecraft:gold_ingot" and .count == 3)] | length == 1' <<<"$state" >/dev/null \
+    || fail "the deposited gold is not in the pouch menu at slot $empty_menu_slot"
+ctl close
+ctl wait 4
+has 0 64 0 minecraft:gold_ingot 3
+has 0 64 0 minecraft:diamond 5
+
+echo "== the pouch: a blue pouch shows the blue store, not the white one =="
+ctl command "clear @s enderstorage:ender_pouch" >/dev/null
+ctl wait 4
+ctl give enderstorage:ender_pouch 1
+ctl wait 4
+ctl select enderstorage:ender_pouch
+ctl wait 4
+say "enderstorage freq held blue blue blue"
+ctl wait 6
+ctl command "execute in minecraft:the_end run tp @s 1.5 64 5.5 0 -90" >/dev/null
+ctl wait 4
+ctl use-item
+ctl wait 8
+state=$(ctl screen)
+echo "  blue pouch screen: $(jq -c '[.slots[] | select(.slot >= 300 and .item != null)]' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:emerald" and .count == 3)] | length == 1' <<<"$state" >/dev/null \
+    || fail "the blue pouch does not list the blue store's 3 emeralds"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:diamond")] | length == 0' <<<"$state" >/dev/null \
+    || fail "the blue pouch shows the white store's diamonds (frequencies are not isolated)"
+ctl close
+ctl wait 4
+
+echo "== the pouch: sneak-use on a chest binds the pouch to that frequency =="
+ctl command "clear @s enderstorage:ender_pouch" >/dev/null
+ctl wait 4
+ctl give enderstorage:ender_pouch 1
+ctl wait 4
+ctl select enderstorage:ender_pouch
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 11.5 64 2.5" >/dev/null
+ctl wait 6
+# Hold shift with `key shift down`, not `interact --sneak`: measured at the
+# hook (pouch/probe-sneak2.log) --sneak's two-tick press reads
+# is_secondary_use_active=Some(false) when on_item_use_first runs and the
+# chest menu opens instead; the persistent key press reads Some(true), binds
+# the pouch to blue,blue,blue and opens no menu.
+ctl key shift down
+ctl wait 10
+ctl interact 12 64 0
+ctl wait 8
+ctl key shift up
+ctl wait 4
+ctl inventory | jq -e '[.hotbar[] | select(.item == "enderstorage:ender_pouch" and (.components // "" | contains("blue,blue,blue")))] | length == 1' >/dev/null \
+    || fail "sneak-using the pouch on the blue chest did not bind it: $(ctl inventory | jq -c '[.hotbar[] | select(.item == "enderstorage:ender_pouch")]')"
+ctl screen | jq -e '.screen != "container"' >/dev/null \
+    || { ctl close; }
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 1.5 64 5.5 0 -90" >/dev/null
+ctl wait 4
+ctl use-item
+ctl wait 8
+state=$(ctl screen)
+echo "  bound pouch screen: $(jq -c '[.slots[] | select(.slot >= 300 and .item != null)]' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:emerald" and .count == 3)] | length == 1' <<<"$state" >/dev/null \
+    || fail "the bound pouch does not list the blue store's 3 emeralds"
+ctl close
+ctl wait 4
+ctl command "clear @s" >/dev/null
+
 echo "== the tank: a water bucket at a tank (the recorded bucket-fill gap) =="
 # GAP, measured at 0b14f8a and still true at 0a875da: the engine's own bucket path empties the
 # item before the mod can refuse it, and `horizon:fluids` -> `FluidTanks::insert` loses the write
@@ -420,5 +527,5 @@ has 0 64 0 minecraft:diamond 5
 expect_info 18 64 0 "minecraft:water 4000 mB"
 expect_info 20 64 0 "minecraft:water 3000 mB"
 
-echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), and both store files survived a relaunch"
+echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), and both store files survived a relaunch"
 exit 0

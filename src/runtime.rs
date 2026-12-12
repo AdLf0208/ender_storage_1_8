@@ -912,6 +912,156 @@ pub fn bucket_swap(held_count: u32) -> Option<BucketSwap> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// The ender pouch (server-built menu over the same frequency store)
+// ---------------------------------------------------------------------------
+
+/// One stack as a pouch-menu click sees it: the item id and the count. Two
+/// shapes with the same item stack together; components are the glue's
+/// resource equality, not this plan's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackShape {
+    pub item: String,
+    pub count: u32,
+}
+
+/// What one click in the pouch's server-built menu moves. The glue executes
+/// the move between the clicked slot, the cursor and (for a quick move) the
+/// other side of the menu; this is only the decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PouchMove {
+    Nothing,
+    /// Take `amount` from the clicked slot onto the cursor.
+    Take {
+        amount: u32,
+    },
+    /// Put `amount` of the cursor into the clicked slot.
+    Place {
+        amount: u32,
+    },
+    /// Exchange the clicked slot's stack with the cursor's (or, for a
+    /// number-key click, with the hotbar slot the button names).
+    Swap,
+    /// Shift-click: the glue routes it (menu slot to the player's inventory,
+    /// inventory slot into the menu).
+    QuickMove,
+    /// Drop `amount` of the clicked slot into the world.
+    Throw {
+        amount: u32,
+    },
+    /// Creative clone: `amount` copies of the clicked stack onto the cursor.
+    Clone {
+        amount: u32,
+    },
+    /// Double-click: gather every matching stack onto the cursor.
+    Gather,
+}
+
+/// Vanilla `ClickType` ids (`AbstractContainerMenu.clicked`).
+pub const CLICK_PICKUP: i32 = 0;
+pub const CLICK_QUICK_MOVE: i32 = 1;
+pub const CLICK_SWAP: i32 = 2;
+pub const CLICK_CLONE: i32 = 3;
+pub const CLICK_THROW: i32 = 4;
+pub const CLICK_QUICK_CRAFT: i32 = 5;
+pub const CLICK_PICKUP_ALL: i32 = 6;
+
+/// Decide one pouch-menu click. `right` is the mouse button (true for the
+/// right button), `mode` the vanilla click-type id, `creative` whether the
+/// player is in creative (clone only), and `max_stack` the clicked item's
+/// stack size.
+pub fn pouch_click(
+    slot: Option<&StackShape>,
+    cursor: Option<&StackShape>,
+    right: bool,
+    mode: i32,
+    creative: bool,
+    max_stack: u32,
+) -> PouchMove {
+    match mode {
+        CLICK_PICKUP => match (slot, cursor) {
+            (Some(held), None) => PouchMove::Take {
+                amount: if right {
+                    held.count.div_ceil(2)
+                } else {
+                    held.count
+                },
+            },
+            (None, Some(carried)) => PouchMove::Place {
+                amount: if right { 1 } else { carried.count },
+            },
+            (Some(held), Some(carried)) if held.item == carried.item => {
+                let room = max_stack.saturating_sub(held.count);
+                PouchMove::Place {
+                    amount: (if right { 1 } else { room }).min(carried.count),
+                }
+            }
+            (Some(_), Some(_)) => PouchMove::Swap,
+            (None, None) => PouchMove::Nothing,
+        },
+        CLICK_QUICK_MOVE => {
+            if slot.is_some() || cursor.is_some() {
+                PouchMove::QuickMove
+            } else {
+                PouchMove::Nothing
+            }
+        }
+        CLICK_SWAP => {
+            if slot.is_some() || cursor.is_some() {
+                PouchMove::Swap
+            } else {
+                PouchMove::Nothing
+            }
+        }
+        CLICK_CLONE => match (slot, cursor) {
+            (Some(_), None) if creative => PouchMove::Clone { amount: max_stack },
+            _ => PouchMove::Nothing,
+        },
+        CLICK_THROW => match slot {
+            Some(held) => PouchMove::Throw {
+                amount: if right { held.count } else { 1 },
+            },
+            None => PouchMove::Nothing,
+        },
+        CLICK_PICKUP_ALL => {
+            if slot.is_some() || cursor.is_some() {
+                PouchMove::Gather
+            } else {
+                PouchMove::Nothing
+            }
+        }
+        // QUICK_CRAFT (drag) and anything else: not executed (recorded gap).
+        _ => PouchMove::Nothing,
+    }
+}
+
+/// How much of each slot a gather (double-click) takes onto the cursor, in
+/// slot order: matching items only, up to `room` in total.
+pub fn gather_amounts(item: &str, room: u32, slots: &[Option<StackShape>]) -> Vec<u32> {
+    let mut left = room;
+    slots
+        .iter()
+        .map(|slot| match slot {
+            Some(shape) if shape.item == item && left > 0 => {
+                let take = shape.count.min(left);
+                left -= take;
+                take
+            }
+            _ => 0,
+        })
+        .collect()
+}
+
+/// How much of the cursor a click outside the menu throws: a left click the
+/// whole stack, a right click one item (vanilla's outside click).
+pub fn outside_throw_amount(cursor_count: u32, right: bool) -> u32 {
+    if right {
+        cursor_count.min(1)
+    } else {
+        cursor_count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1533,5 +1683,138 @@ mod tank_tests {
             })
         );
         assert_eq!(bucket_swap(0), None, "an empty hand has nothing to swap");
+    }
+
+    fn shape(item: &str, count: u32) -> StackShape {
+        StackShape {
+            item: item.to_owned(),
+            count,
+        }
+    }
+
+    #[test]
+    fn a_pouch_pickup_takes_all_left_and_half_right() {
+        let diamonds = shape("minecraft:diamond", 5);
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, false, 0, false, 64),
+            PouchMove::Take { amount: 5 }
+        );
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, true, 0, false, 64),
+            PouchMove::Take { amount: 3 },
+            "a right click takes half, rounded up like vanilla"
+        );
+        assert_eq!(
+            pouch_click(None, None, false, 0, false, 64),
+            PouchMove::Nothing
+        );
+    }
+
+    #[test]
+    fn a_pouch_place_puts_all_left_and_one_right_and_merges_only_the_same_item() {
+        let gold = shape("minecraft:gold_ingot", 7);
+        assert_eq!(
+            pouch_click(None, Some(&gold), false, 0, false, 64),
+            PouchMove::Place { amount: 7 }
+        );
+        assert_eq!(
+            pouch_click(None, Some(&gold), true, 0, false, 64),
+            PouchMove::Place { amount: 1 }
+        );
+        let stacked = shape("minecraft:gold_ingot", 60);
+        assert_eq!(
+            pouch_click(Some(&stacked), Some(&gold), false, 0, false, 64),
+            PouchMove::Place { amount: 4 },
+            "a left click merges only up to the item's stack size"
+        );
+        assert_eq!(
+            pouch_click(Some(&stacked), Some(&gold), true, 0, false, 64),
+            PouchMove::Place { amount: 1 }
+        );
+        let diamonds = shape("minecraft:diamond", 5);
+        assert_eq!(
+            pouch_click(Some(&diamonds), Some(&gold), false, 0, false, 64),
+            PouchMove::Swap,
+            "a different item on the cursor swaps with the slot"
+        );
+    }
+
+    #[test]
+    fn a_pouch_quick_move_throw_clone_and_gather_follow_the_click_mode() {
+        let diamonds = shape("minecraft:diamond", 5);
+        let gold = shape("minecraft:gold_ingot", 7);
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, false, 1, false, 64),
+            PouchMove::QuickMove
+        );
+        assert_eq!(
+            pouch_click(None, Some(&gold), false, 1, false, 64),
+            PouchMove::QuickMove,
+            "a shift-clicked inventory slot deposits its stack"
+        );
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, false, 2, false, 64),
+            PouchMove::Swap,
+            "a number-key click swaps with the hotbar"
+        );
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, false, 4, false, 64),
+            PouchMove::Throw { amount: 1 }
+        );
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, true, 4, false, 64),
+            PouchMove::Throw { amount: 5 }
+        );
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, false, 3, true, 64),
+            PouchMove::Clone { amount: 64 },
+            "creative clone fills the cursor to the item's stack size"
+        );
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, false, 3, false, 64),
+            PouchMove::Nothing,
+            "clone is creative only"
+        );
+        assert_eq!(
+            pouch_click(Some(&diamonds), Some(&diamonds), false, 6, false, 64),
+            PouchMove::Gather,
+            "a double click gathers the same item"
+        );
+        assert_eq!(
+            pouch_click(Some(&diamonds), None, false, 5, false, 64),
+            PouchMove::Nothing,
+            "drag (quick-craft) is not executed by this port"
+        );
+    }
+
+    #[test]
+    fn a_pouch_gather_takes_matching_stacks_in_order_up_to_the_room_left() {
+        let slots = vec![
+            Some(shape("minecraft:diamond", 5)),
+            Some(shape("minecraft:gold_ingot", 7)),
+            Some(shape("minecraft:diamond", 64)),
+            None,
+            Some(shape("minecraft:diamond", 3)),
+        ];
+        assert_eq!(
+            gather_amounts("minecraft:diamond", 70, &slots),
+            vec![5, 0, 64, 0, 1],
+            "menu order, matching items only, stopping at the cursor's room"
+        );
+        assert_eq!(
+            gather_amounts("minecraft:diamond", 0, &slots),
+            vec![0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn a_click_outside_the_pouch_menu_throws_one_or_the_whole_cursor() {
+        assert_eq!(
+            outside_throw_amount(9, false),
+            9,
+            "left click throws the whole stack"
+        );
+        assert_eq!(outside_throw_amount(9, true), 1, "right click throws one");
+        assert_eq!(outside_throw_amount(0, false), 0);
     }
 }

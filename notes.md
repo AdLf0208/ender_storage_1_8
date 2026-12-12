@@ -1003,17 +1003,163 @@ and the tank stays empty).
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
 
+## The pouch (0.2.6, 2026-12-12, pin `11cd443`)
+
+**Gate first (GREEN):** `ports/_shared/evidence/enderstorage/pouch/gate.log`.
+Jar semantics cited from `ItemEnderPouch` (javap): item `enderstorage:ender_pouch`,
+stacks to 1, use (not sneaking, server) reads the frequency from the stack
+(default white/white/white) and opens the shared per-frequency
+`EnderItemStorage` container; sneak-use on an ender chest
+(`onItemUseFirst`) writes that chest's frequency to the stack; dye bands are
+model overlays over the same frequency component this port already registers.
+Pin surfaces per part at `11cd443`: `MenusServerHost::open_menu` (rows/title/
+items), `hook:menu_clicked` + `hook:menu_closed`, `MenuRef` slot/cursor/
+slot_backing, `ItemPart::use_item` and `ItemPart::on_item_use_first` all
+present. `Registrar::item_container` is present but not needed: pouch items
+are shared by frequency in the store, not held inside the stack. Tank-fill
+gap untouched (above).
+
+**TDD red first:** `pouch/red-unit.log` — 41 errors for the missing
+`pouch_click`/`PouchMove`/`StackShape`/`gather_amounts`/`outside_throw_amount`
+before the runtime rules existed. Adopted after implementation:
+`pouch/unit2.log`, **55 passed** (50 before + 5 pouch tests:
+pickup half/full, place/merge, quick-move/throw/clone/gather modes,
+gather amounts, outside-throw amount).
+
+**Implementation (minimal faithful subset over the same store):**
+
+- `runtime.rs`: `StackShape`, `PouchMove`, `pouch_click` for click modes
+  0 (pickup/place/swap), 1 (quick-move), 2 (number-key swap), 3 (creative
+  clone), 4 (throw) and 6 (double-click gather); mode 5 (quick-craft drag)
+  returns `Nothing` — recorded gap below. Plus `gather_amounts` and
+  `outside_throw_amount`.
+- `support.rs`: the `Pouch` item Part — `use_item` opens a 3-row server menu
+  (`open_menu`, title `Ender Pouch`) over `store.slots(frequency)` and
+  records the window's frequency + snapshot; `on_item_use_first` binds the
+  pouch to a sneaking-clicked chest's frequency (colours only; the owned-
+  frequency path is gap 3). `on_menu_clicked` executes the plan between
+  menu slots, player inventory slots and the cursor in transactions
+  (take/place/swap/quick-move/gather/throw/clone/number-swap), then
+  `commit_pouch_menu` merges the menu delta into the frequency store and
+  publishes it into loaded chests, so a pouch deposit reads back in a chest
+  at once. `on_menu_closed` forgets the window.
+- `lib.rs`: `menu_clicked` / `menu_closed` hooks into the above.
+- Content: `ender_pouch` item (bundle template, max stack 1), item model
+  and the shaped recipe (pattern `BLB/LPL/BWB`, result 1 pouch).
+
+**Upstream defects fixed:**
+
+- The pouch recipe as carried from the jar used `#c:leathers`,
+  `#c:ender_pearls` and `#c:wools`. At 26.3 those tags do not resolve (the
+  first launcher run logs `recipes: invalid ingredient (unresolved tag …)`
+  for each, so the recipe could never match). The port now uses the vanilla
+  equivalents the chest/tank recipes already use: `minecraft:leather`,
+  `minecraft:ender_pearl`, `#minecraft:wool`. Pattern and result unchanged;
+  a user notices the recipe loads and crafts a default-frequency pouch
+  instead of nothing.
+
+**Harness defects measured and fixed (not port bugs):**
+
+- Aim: `ctl use-item` right-clicks the crosshair target. The legs before
+  the pouch phases left the crosshair on the blue chest at 12,64,0, so the
+  first run's pouch screen showed that chest's 3 emeralds at slot 300
+  (`pouch/e2e-pouch-aimfail.log`). The leg now teleports to pitch -90
+  (target null, printed) before each pouch use-in-air.
+- Sneak: `ctl interact --sneak` presses shift for two ticks, which reads
+  `is_secondary_use_active=Some(false)` at `on_item_use_first` in this
+  offscreen agent (debug probe `pouch/probe-sneak.log`: the chest menu
+  opened, nothing bound). Holding shift with `ctl key shift down` across
+  the interact reads `Some(true)`, binds `blue,blue,blue` and opens no menu
+  (`pouch/probe-sneak2.log`). The leg uses the persistent press.
+
+**In-game proof (launcher-built game, `tools/e2e.sh` pouch legs):**
+
+- White pouch (default frequency): menu lists the white store's
+  `minecraft:diamond x5` at slot 300; deposit 3 gold ingots through the
+  menu (click player slot, click empty menu slot 301) reads back in chest A
+  (`has(0,64,0) minecraft:gold_ingot x3` and diamonds x5 still).
+- Blue pouch (`/enderstorage freq held blue blue blue`): menu lists
+  `minecraft:emerald x3` at slot 300 and no diamonds (frequency isolation).
+- Sneak-bind: persistent-shift interact on the blue chest writes
+  `blue,blue,blue` into the pouch component, opens no chest menu, and the
+  bound pouch then lists the 3 emeralds.
+- Unmodded control (`tools/e2e-control.sh`): `unknown item
+  enderstorage:ender_pouch`, 0 pouches in inventory. Chest/tank/dialect
+  legs green in the same runs; tank fill by a full bucket still asserts the
+  recorded pin gap verbatim (see Recut section).
+- Vision: none — headless/offscreen runs, no screenshot taken, no visual
+  claim. Assertions are parsed `ctl screen`/`inventory`/`container` replies
+  with the blue-isolation and vanilla-barrel differentials plus inverted
+  SELFTEST legs.
+
+| pouch family | result |
+|---|---|
+| use opens same-frequency store (5 diamonds) | tested (`pouch screen … diamond slot 300`) |
+| deposit through pouch menu reads back in chest (3 gold) | tested (`pouch after deposit … gold slot 301`, `has … gold_ingot x3`) |
+| blue pouch isolation (3 emeralds, no diamonds) | tested (`blue pouch screen … emerald slot 300`) |
+| sneak-use binds pouch to chest frequency | tested (component `blue,blue,blue`, bound pouch lists emeralds) |
+| pickup/place/swap/quick-move/throw/clone/gather click modes | unit-tested (`pouch_click` modes 0/1/2/3/4/6); in-game legs exercise pickup+place (deposit) |
+| quick-craft drag (mode 5) | `not ported` — `pouch_click` returns `Nothing`; recorded gap |
+| pouch crafting recipe | loads at 26.3 after the tag fix above; crafting a pouch in game is not asserted (custom `create_recipe` frequency-setting stays gap 6) |
+| recolour recipe | `not ported` — gap 6, no crafting hook |
+| owned-frequency pouch bind (owner/anarchy) | `not ported` — gap 3; bind writes colours only |
+| unmodded control refuses pouch id | tested (`e2e-control.log`) |
+
+**Ladder** (evidence in `ports/_shared/evidence/enderstorage/pouch/`;
+compile steps forwarded to the remote runner with `BUILD_LOCAL` unset,
+except the scoped locals named in the slice report: local `rustfmt` edits
+because the remote pull excludes `*.rs`, and the launcher game/e2e legs
+because the launcher export and `GAME`/`CTL` env are local to this box):
+
+| Step | Result |
+|---|---|
+| unit | `cargo test --offline`: **55 passed**, EXIT:0 (`unit2.log`) |
+| format | `cargo fmt --check`: EXIT:0 (`fmt2.log`) |
+| clippy | `cargo clippy --all-targets --offline -- -D warnings`: EXIT:0 (`clippy2.log`) |
+| package | `rm -f Cargo.lock && cargo horizon-mod build` twice: byte-identical (`build5-1.log`, `build5-2.log`) |
+| registry check | `cargo horizon-mod check enderstorage.hmod`: 0.2.6 native-1/11cd443…/e59da909…, EXIT:0 (`check.log`) |
+| fits | `… fits … --build 11cd443…`: `11cd443 made for`, EXIT:0 (`fits.log`) |
+| verify | `verify-sdk-package.py enderstorage`: **1/1**, 55 tests (`verify.log`) |
+| dialect (static) | `check_261_dialect.py enderstorage.hmod`: EXIT:0, pouch recipe included (`dialect-static.log`) |
+| in game | default `PASS` + `EXIT:0` (`e2e-default.log`); `SELFTEST=1` `FAIL` + `EXIT:1` (`e2e-selftest.log`); control `PASS`/`FAIL` pair (`e2e-control.log`, `e2e-control-selftest.log`); dialect `PASS`/`FAIL` pair (`e2e-dialect.log`, `e2e-dialect-selftest.log`) |
+
+Package 0.2.6: **64,238 B**, SHA-256
+`24b34ab292deef78e5308af7c238760a54404b9c026fe893c055edb58a6b1745`, 25 entries,
+no packed `Cargo.lock`. Manifest description and README updated so they no
+longer say the pouch is unported.
+
+Gap 2 is closed except: quick-craft drag in the pouch menu (mode 5, above),
+and the pouch-side parts of gaps 3 (owned frequencies) and 6 (custom
+create/recolour recipes). All other gaps from the Recut section stay open
+verbatim. Nothing was published in this slice.
+
+Changelog (0.2.6): The ender pouch is ported. Using it in hand opens a
+server-built 27-slot menu over the same per-frequency store as the ender
+chest (default white/white/white, or the frequency in its pouch component):
+pick up, place, swap, shift-click, number-key swap, throw, creative clone
+and double-click gather all move items between the menu, your inventory
+and the cursor, and a deposit made through the pouch reads back in a chest
+of the same frequency at once. Sneak-using the pouch on an ender chest
+binds the pouch to that chest's frequency. The pouch recipe's NeoForge
+`c:` tags are replaced with the vanilla leather/ender pearl/wool items so
+the recipe loads at 26.3. Quick-craft drags in the pouch menu, owned
+frequencies and grid crafting that carries colours are still not ported.
+Built against SDK `11cd443` / mixins `e59da909` for 26.3.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
 ## Next slice
 
-Pouch (notes gap 2, verbatim: "Pouch deferred. A pouch opens the same inventory
-from an item; a mod item cannot open a block container menu, so it needs a
-server-built menu (native_open_menu + full menu_clicked handling) — the
-akashictome precedent, but a real container click model."). Fits the machines
-tier (same block-entity store and container surface as the chest). Gate first:
-re-grep the 11cd443 SDK api-source for open_menu, menu_clicked and
-item_container and stop as blocked(symbol) if any is missing. Proof assertion:
-give the pouch, use it beside a frequency chest holding 5 diamonds, and assert
-the server-built menu lists those 5 diamonds on the white/white/white
-frequency, a deposit through the pouch menu reads back in the chest at the same
-frequency, a blue-frequency pouch shows the blue store (3 emeralds) and not the
-diamonds, and the unmodded control refuses the pouch id.
+Owned (personal) frequencies (notes gap 3, verbatim: "Personal (owned)
+frequencies deferred. The owner/ownerName part of upstream's Frequency (the
+diamond personal item, sneak to detach) is not modelled; frequencies are
+the three colours only."). Fits the machines tier (same frequency store,
+chest/tank/pouch surfaces now all bind colours). Gate first: jar semantics
+for the personal item and owner fields cited, and re-grep the 11cd443 SDK
+for the component/store-key surfaces needed; stop as blocked(symbol) per
+part if any is missing. Proof assertion: make a frequency owned by the
+player (component carries the owner), assert the owned chest/tank/pouch
+bound to it lists the owned store's items and a public (unowned) pouch on
+the same colours does not, sneak-detach returns the pouch to colours-only,
+and the unmodded control refuses the ids — each on parsed ctl replies with
+a SELFTEST inversion.

@@ -78,6 +78,13 @@ ctl wait 10
 inv_chests=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "enderstorage:ender_chest") ] | length')
 echo "  enderstorage:ender_chest items in inventory: $inv_chests"
 
+echo "== give enderstorage:ender_pouch (must be refused) =="
+give_reply_pouch=$(ctl give enderstorage:ender_pouch 1 2>&1 || true)
+echo "  give reply: $give_reply_pouch"
+ctl wait 10
+inv_pouches=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "enderstorage:ender_pouch") ] | length')
+echo "  enderstorage:ender_pouch items in inventory: $inv_pouches"
+
 unknown_seen=no
 case "$reply $reply_tank" in
     *Unknown*|*unknown*) unknown_seen=yes ;;
@@ -98,7 +105,12 @@ case "$block_tank" in
     enderstorage:*) fail "the unmodded control accepted enderstorage:ender_tank (block=$block_tank)" ;;
 esac
 [ "$inv_chests" = "0" ] || fail "the unmodded control gave enderstorage:ender_chest x$inv_chests"
+[ "$inv_pouches" = "0" ] || fail "the unmodded control gave enderstorage:ender_pouch x$inv_pouches"
+case "$give_reply_pouch" in
+    *unknown*|*Unknown*) ;;
+    *) fail "the unmodded control's pouch give reply does not refuse the id: $give_reply_pouch" ;;
+esac
 [ "$unknown_seen" = "yes" ] || fail "no Unknown wording in the setblock replies: $reply / $reply_tank"
 
-echo "PASS: the unmodded control game refused enderstorage:ender_chest and enderstorage:ender_tank (block=$block_chest / $block_tank, inventory chests=$inv_chests, Unknown wording=$unknown_seen)"
+echo "PASS: the unmodded control game refused enderstorage:ender_chest, enderstorage:ender_tank and enderstorage:ender_pouch (block=$block_chest / $block_tank, inventory chests=$inv_chests, pouches=$inv_pouches, Unknown wording=$unknown_seen)"
 exit 0

@@ -18,8 +18,10 @@ the content in `assets/` + `data/`. See
 [notes.md § "Migration to the SDK format"](notes.md#migration-to-the-sdk-format-020-2026-11-18)
 for the file map, the helper→hook table and the traps.
 
-The pouch, personal (owned) frequencies, the three dye pads, grid crafting that
-carries colours, the lid animation and the custom renderers are deferred; see
+The pouch is ported (use it in hand to open its frequency's store;
+sneak-use it on a chest to bind it). Personal (owned) frequencies, the three
+dye pads, grid crafting that carries colours, the lid animation and the
+custom renderers are deferred; see
 [notes.md](notes.md) for the upstream analysis, the hook table, the deviations
 and the in-game evidence.
 
