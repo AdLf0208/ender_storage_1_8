@@ -1323,3 +1323,166 @@ the anarchy parts of owned frequencies. Proof assertion for pads: aim at
 one pad of a chest, click a dye, assert only that band changed (parsed
 info) and exactly one dye was consumed, next-band cycle as the
 counterfactual.
+
+## Dye pads gate + config file (0.2.8, 2026-12-13, pin `11cd443`)
+
+**Gate first (logged before any edit):**
+`ports/_shared/evidence/enderstorage/dyepads/gate.log`.
+
+- **Dye pads: `blocked(dye-pad-subhit-region)`.** The pad geometry *is*
+  recoverable from the jar (`SELECTION_BUTTON` cuboid plus the chest/tank
+  `buttonT` transforms in `BlockEnderChest`/`BlockEnderTank`, indices 1-3),
+  and `BlockHit.point` *is* present at the pin (`BlockClick.hit`). But
+  upstream's subHit is not a point classification: `BlockEnderStorage.
+  useItemOn` re-raytraces from the player (`RayTracer.retrace`) and takes
+  the first hit of CCL's IndexedVoxelShape set (chest 0, pads 1-3 only
+  with the lid closed, latch 4). The pin has no retrace/subHit/indexed
+  first-hit, and its point lands on this port's template shape (barrel for
+  the chest, cauldron for the tank), not upstream's indexed set (pad boxes
+  at y[0.875,0.9375], z[0.375,0.625] interior). Reproducing the first-hit
+  result means reimplementing CCL's raytracer from a library in neither
+  the jar nor the pin. The documented substitute stands: one dye click
+  sets the next band (left, middle, right), consumes one dye. Upstream's
+  pad-branch same-colour FAIL/no-shrink rule is recorded in the gate and
+  not carried by the cycle gesture.
+- **Config file: GREEN for `anarchyMode`.** The pin's registered-config
+  surface (`register_configs` with `ConfigKind::Common`, `config_loading`/
+  `config_reloading` handing back `ConfigFile{text}`, the bhc/bwncr
+  precedent shape) carries `config/enderstorage.cfg` — upstream's
+  `./config/EnderStorage.cfg` path — with the game writing the default
+  `anarchyMode=false` when missing. Both anarchy parts from the jar are
+  implemented (below). Deviations: the file syntax is the port's
+  `key=value` text (the parser also accepts the CCL-ish `B:` spelling),
+  not upstream's category format; the other upstream keys are not carried
+  (gap 9 remainder: `personalItem` stays the baked diamond default,
+  `item_storage_size` stays fixed 27, creator visuals/sounds have no
+  port features to switch).
+
+**TDD red first:** `dyepads/red-unit.log` — 15 missing-symbol errors for
+`anarchy_mode`/`pouch_bind_frequency`/`broken_drop_frequency`, EXIT:101.
+Green: `dyepads/unit2.log`, **62 passed** (59 before + 3: config parsing
+and default, the pouch-bind strip matrix, the break-drop strip/drop
+matrix).
+
+**Implementation:**
+
+- `runtime.rs`: `anarchy_mode(text)` (last value wins, unknown/missing
+  leaves the public default), `pouch_bind_frequency` (anarchy strips an
+  absent/other owner, own owner kept), `broken_drop_frequency` (anarchy:
+  colours-only item plus a personal-item drop iff owned).
+- `support.rs`: `register_config` pushes the Common config
+  (`enderstorage.cfg`, default text), `config_loaded` keeps the parsed
+  switch in `Core.anarchy` (default false until the game hands the file
+  back); the pouch Part's `on_item_use_first` binds through
+  `pouch_bind_frequency`; `loot_drops` writes the stripped frequency and
+  pushes one diamond when `broken_drop_frequency` says so.
+- `lib.rs`: `register_configs`/`config_loading`/`config_reloading` hooks.
+- Manifest version 0.2.8 (`horizon-mod.toml` and `Cargo.toml`); description
+  gains the anarchy sentence. No publishing in this slice.
+
+**In-game proof (launcher-built game `native-11cd443-52505c758495`,
+`dyepads/e2e-default.log`, PASS + EXIT:0):**
+
+- The game wrote the registered config at
+  `…/enderstorage-home.XXXXXX/config/enderstorage.cfg` defaulting
+  `anarchyMode=false` (parsed grep in the leg).
+- At that default, a pouch sneak-bound to a chest owned by another uuid
+  (stocked through its block-entity compound) kept the owner exactly:
+  `pouch components before the flip: {"enderstorage:frequency":"white,white,white@00000000000000000000000000000001"}`.
+- After `sed` flipped the file to `anarchyMode=true` on disk (the game
+  reloads it; the leg waits 100 ticks), the same bind carried exactly
+  `{"enderstorage:frequency":"white,white,white"}` — no `@` — while the
+  chest's info still read `(owner 00000000000000000000000000000001)`.
+- Breaking that owned chest in survival: the break reply names
+  `"drops":{"enderstorage:ender_chest":1,"minecraft:diamond":1}`; the
+  ground reads are `chest plain ground=1 inv=0, chest owned ground=0
+  inv=0, diamonds ground=1 inv=0` — colours-only item, no owned item,
+  one diamond beside it.
+- Same run: every chest, tank, pouch, owned-frequency, bug-1/bug-2 and
+  cauldron leg stays green; the tank-fill pin gap still asserts verbatim.
+- SELFTEST (`dyepads/e2e-selftest.log`, FAIL + EXIT:1):
+  `FAIL: expected an empty container at 4,64,0; got [{"count":5,"item":"minecraft:diamond"}]`
+  (the anarchy legs carry their own before-flip differential above).
+- Unmodded control (`dyepads/e2e-control.log`, PASS + EXIT:0; SELFTEST
+  FAIL + EXIT:1): `Unknown block type 'enderstorage:ender_chest'` etc.,
+  0 chests/pouches. Dialect (`dyepads/e2e-dialect.log`, PASS + EXIT:0;
+  SELFTEST FAIL + EXIT:1).
+- Vision: none — headless/offscreen runs, no screenshot taken, no visual
+  claim. Assertions are parsed `ctl inventory`/`entities`/`info`/break
+  replies and the on-disk config text.
+
+**Harness defect measured and fixed (not a port bug):** the first default
+run (`dyepads/e2e-default-floorfail.log`, FAIL + EXIT:1) proved the break
+drops in its reply (`on_ground` chest at x=30.3) but read no item entity:
+the arena floor ended at x=24 and the chest stands at x=28, so the drop
+fell into the End void. The floor/air fills now reach x=34 and the break
+reply's drops map is asserted directly; the re-run above is green.
+
+| dye-pad / config family | result |
+|---|---|
+| aim at one wool pad, only that band changes | `blocked(dye-pad-subhit-region)` — gate above; next-band cycle stands in |
+| same-colour pad click refused without consuming | `not ported` — pad-branch semantics, not carried by the cycle |
+| game writes `config/enderstorage.cfg` defaulting `anarchyMode=false` | tested (file found under the scratch instance, parsed grep) |
+| pouch bind keeps another owner's frequency at the default | tested (component exact `white,white,white@…01`) |
+| flip file to `anarchyMode=true` on disk; bind strips to colours-only, chest keeps owner | tested |
+| break an owned chest in anarchy: colours-only item + one diamond, no owned item | tested |
+| `personalItem` / `item_storage_size` config keys | `not ported` — gap 9 remainder (baked diamond, fixed 27) |
+| pick-block (`getCloneItemStack`) anarchy strip | `not ported` — the port has no clone-item hook; break/pouch parts only |
+
+**Ladder** (evidence in `ports/_shared/evidence/enderstorage/dyepads/`;
+compile steps forwarded with `BUILD_LOCAL` unset, except fmt: forwarded
+`cargo fmt --check` failed EXIT:1 on style twice (`fmt.log`, `fmt3.log`),
+so the fixes landed by scoped-local `cargo fmt` under BUILD_LOCAL=1
+(`fmt-local.log`, `fmt-local2.log` — remote pull excludes `*.rs`, 0.2.7
+precedent) and the forwarded checks are green after (`fmt2.log`,
+`fmt4.log`); launcher build and e2e legs scoped-local after logged
+forwarded failures of those exact steps: launcher EXIT:127
+(`launcher-forwarded.log`), e2e EXIT:127 on the far box
+(`e2e-forwarded.log`)):
+
+| Step | Result |
+|---|---|
+| unit | `cargo test --offline`: **62 passed**, EXIT:0 (`unit2.log`) |
+| format | `cargo fmt --check`: EXIT:0 forwarded (`fmt4.log`) |
+| clippy | `cargo clippy --all-targets --offline -- -D warnings`: EXIT:0 (`clippy2.log`; first run EXIT:101 on two unused imports, fixed) |
+| package | `rm -f Cargo.lock && cargo horizon-mod build` twice: byte-identical (`build1.log`, `build2.log`) |
+| registry check | `cargo horizon-mod check enderstorage.hmod`: 0.2.8 native-1/11cd443…/e59da909…, EXIT:0 (`check.log`) |
+| fits | `… fits … --build 11cd443…`: `11cd443 made for`, EXIT:0 (`fits.log`) |
+| verify | `verify-sdk-package.py enderstorage`: **1/1**, 62 tests (`verify.log`) |
+| dialect (static) | `check_261_dialect.py enderstorage.hmod`: EXIT:0 (`dialect-static.log`) |
+| in game | default PASS + EXIT:0 (`e2e-default.log`); SELFTEST FAIL + EXIT:1; control PASS/FAIL pair; dialect PASS/FAIL pair |
+
+Package 0.2.8: **70,129 B**, SHA-256
+`4b82a8f038b3608a0057814153a81bd85724de2a9aec2839595634bd32564d7d`, 25
+entries, no packed `Cargo.lock`.
+
+Gap 4 stays `blocked(dye-pad-subhit-region)`; gap 9 is closed for
+`anarchyMode` only (the `personalItem` and `item_storage_size` keys stay
+open, baked diamond and fixed 27). All other gaps stay open verbatim
+(faithful grid crafting, tank fill by a full bucket pin gap, custom
+renderer/lid, pouch quick-craft drag).
+
+Changelog (0.2.8): The config file is carried for anarchy mode. The game
+writes `config/enderstorage.cfg` with `anarchyMode=false` by default; with
+`anarchyMode=true` a pouch bound to another player's chest takes the
+public frequency instead of the owned one, and a broken owned chest or
+tank drops its item colours-only plus one diamond. The three dye pads
+stay blocked on the pin having no CodeChickenLib-style sub-hit retrace
+(the next-band dye cycle is unchanged). Built against SDK `11cd443` /
+mixins `e59da909` for 26.3.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+## Next slice
+
+The config remainder of gap 9: the `personalItem` key. Gate first on the
+registered-config surface just landed (it carries the file; the key is
+parse-only) — upstream `EnderStorageConfig.getPersonalItem` (default
+`minecraft:diamond`, invalid id resets to diamond) drives assign/detach
+identity and the anarchy break drop. Proof assertion, in game: flip
+`personalItem=minecraft:emerald` in `config/enderstorage.cfg` (the game
+reloads it), assert a diamond click on a fresh chest assigns nothing and
+consumes nothing (parsed info colours-only, diamond count unchanged),
+then an emerald click assigns (info names the owner, exactly one emerald
+consumed) — and the dye pads are re-gated at the next pin before other
+work, as a `blocked(...)` slice is re-checked at every pin.

@@ -272,6 +272,60 @@ pub fn personal_action(
     }
 }
 
+/// Whether a config text turns anarchy mode on (upstream `anarchyMode`,
+/// default false: "Causes chests to lose personal settings and drop the
+/// diamond on break"). The port's registered config file is `key=value`
+/// text; the CCL-ish `B:` type prefix upstream's file carries is accepted
+/// too. A missing or unrecognised value leaves the default (public), and a
+/// repeated key keeps its last value.
+#[must_use]
+pub fn anarchy_mode(text: &str) -> bool {
+    let mut value = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let key = key.strip_prefix("B:").unwrap_or(key).trim();
+        if key == "anarchyMode" {
+            value = raw.trim() == "true";
+        }
+    }
+    value
+}
+
+/// The frequency a pouch takes when it is sneak-bound to a chest by
+/// `player` (upstream `ItemEnderPouch.onItemUseFirst`): in anarchy mode a
+/// frequency whose owner is absent or another player loses its owner; at
+/// the default it is carried as-is.
+#[must_use]
+pub fn pouch_bind_frequency(frequency: Frequency, anarchy: bool, player: u128) -> Frequency {
+    if anarchy && frequency.owner != Some(player) {
+        frequency.without_owner()
+    } else {
+        frequency
+    }
+}
+
+/// What a broken chest or tank drops in anarchy terms (upstream
+/// `BlockEnderStorage.createItem`/`getDrops`): the item's frequency, and
+/// whether one personal item is dropped beside it. In anarchy mode the
+/// item is colours-only and an owned frequency also drops the personal
+/// item; at the default the item carries the frequency as-is and nothing
+/// extra drops.
+#[must_use]
+pub fn broken_drop_frequency(frequency: Frequency, anarchy: bool) -> (Frequency, bool) {
+    if anarchy {
+        (frequency.without_owner(), frequency.has_owner())
+    } else {
+        (frequency, false)
+    }
+}
+
 /// One of the three colour bands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Band {
@@ -1640,6 +1694,48 @@ f blue,blue,blue
         assert_eq!(personal_action(RED, false, false, 7), None);
         assert_eq!(personal_action(owned, false, true, 7), None);
         assert_eq!(personal_action(RED, false, true, 7), None);
+    }
+
+    #[test]
+    fn anarchy_mode_parses_key_value_and_defaults_public() {
+        // Upstream default is false (EnderStorageConfig `anarchyMode`); the
+        // port's registered config file is key=value text, and the CCL-ish
+        // `B:` spelling is accepted too. Anything else leaves the default.
+        assert!(!anarchy_mode(""));
+        assert!(!anarchy_mode("anarchyMode=false\n"));
+        assert!(anarchy_mode("anarchyMode=true\n"));
+        assert!(anarchy_mode("# comment\nB:anarchyMode = true\n"));
+        assert!(!anarchy_mode("anarchyMode=perhaps\n"));
+        assert!(!anarchy_mode("personalItem=minecraft:emerald\n"));
+        assert!(
+            anarchy_mode("anarchyMode=false\nanarchyMode=true\n"),
+            "a repeated key keeps its last value"
+        );
+    }
+
+    #[test]
+    fn anarchy_pouch_bind_strips_only_another_owners_frequency() {
+        // Upstream ItemEnderPouch.onItemUseFirst: in anarchy mode a bind
+        // drops the owner unless it is the binding player; at the default
+        // (anarchy off) the pouch carries the chest frequency as-is.
+        let owned_other = RED.with_owner(99);
+        let owned_self = RED.with_owner(7);
+        assert_eq!(pouch_bind_frequency(owned_other, false, 7), owned_other);
+        assert_eq!(pouch_bind_frequency(owned_other, true, 7), RED);
+        assert_eq!(pouch_bind_frequency(owned_self, true, 7), owned_self);
+        assert_eq!(pouch_bind_frequency(RED, true, 7), RED);
+    }
+
+    #[test]
+    fn anarchy_break_strips_owner_and_drops_the_personal_item() {
+        // Upstream BlockEnderStorage.createItem/getDrops: in anarchy mode
+        // the dropped item is colours-only, and an owned frequency also
+        // drops one personal item; at the default nothing changes.
+        let owned = RED.with_owner(7);
+        assert_eq!(broken_drop_frequency(owned, false), (owned, false));
+        assert_eq!(broken_drop_frequency(owned, true), (RED, true));
+        assert_eq!(broken_drop_frequency(RED, true), (RED, false));
+        assert_eq!(broken_drop_frequency(RED, false), (RED, false));
     }
 
     #[test]

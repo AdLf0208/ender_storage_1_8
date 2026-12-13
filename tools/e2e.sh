@@ -34,6 +34,11 @@
 #    owned store while a public pouch on the same colours does not, two owned
 #    tanks share the owned fluid store, and a sneaking diamond click detaches
 #    back to colours-only (diamond returned);
+#  - anarchyMode (config/enderstorage.cfg, written by the game at the
+#    upstream default false): a pouch bound to another player's chest keeps
+#    its owner; after the file is flipped to true on disk (the game reloads
+#    it), the same bind is colours-only, and breaking an owned chest drops
+#    it colours-only plus one diamond;
 #  - both store files survive `save` + relaunch.
 #
 # SELFTEST=1 flips the sharing assertion (it must FAIL), proving the scenario
@@ -159,8 +164,12 @@ arena() {
         fi
     done
     [ "$loaded" = true ] || fail "the End arena chunk never loaded"
-    ctl command "execute in minecraft:the_end run fill -8 63 -8 24 63 24 minecraft:stone"
-    ctl command "execute in minecraft:the_end run fill -8 64 -8 24 74 24 minecraft:air"
+    # The floor reaches x=34: the anarchy chest stands at 28,64,0 and its
+    # broken drop bounced to x=30.3 and fell into the End void on a floor
+    # ending at 24 (measured: drops{chest,diamond} in the break reply, no
+    # item entity left to read).
+    ctl command "execute in minecraft:the_end run fill -8 63 -8 34 63 24 minecraft:stone"
+    ctl command "execute in minecraft:the_end run fill -8 64 -8 34 74 24 minecraft:air"
     ctl command "execute in minecraft:the_end run kill @e[type=!player]"
     ctl wait 20
 }
@@ -701,6 +710,99 @@ ctl close
 ctl wait 4
 ctl command "clear @s" >/dev/null
 
+echo "== anarchy: the registered config defaults public; a pouch bind keeps another owner's frequency =="
+# The game writes config/enderstorage.cfg (this mod's registered Common
+# config) with upstream's default anarchyMode=false when the world starts.
+CFG=$(find "$SCRATCH" -name 'enderstorage.cfg' -type f | head -n 1)
+[ -n "$CFG" ] || fail "the game wrote no enderstorage.cfg under $SCRATCH: $(find "$SCRATCH" -name '*.cfg' -o -name '*.toml' 2>/dev/null | head -5)"
+echo "  config file: $CFG"
+grep -q '^anarchyMode=false' "$CFG" || fail "the registered config does not default to anarchyMode=false: $(cat "$CFG")"
+# A chest owned by ANOTHER uuid (the harness player cannot own it): stock
+# its block entity compound with the owned frequency text the codec reads.
+OTHER=00000000000000000000000000000001
+ctl command "execute in minecraft:the_end run setblock 28 64 0 enderstorage:ender_chest"
+ctl wait 10
+ctl command "execute in minecraft:the_end run data merge block 28 64 0 {frequency:\"white,white,white@$OTHER\"}"
+ctl wait 10
+expect_info 28 64 0 "owner $OTHER"
+# Sneak-bind a pouch with anarchy still off: it carries the owner as-is.
+ctl command "gamemode creative" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 4
+ctl give enderstorage:ender_pouch 1
+ctl wait 4
+ctl select enderstorage:ender_pouch
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 27.5 64 2.5"
+ctl wait 6
+ctl key shift down
+ctl wait 10
+ctl interact 28 64 0
+ctl wait 8
+ctl key shift up
+ctl wait 4
+pouch_comp=$(ctl inventory | jq -r '[.hotbar[] | select(.item == "enderstorage:ender_pouch")] | first | .components // ""')
+echo "  pouch components before the flip: $pouch_comp"
+case "$pouch_comp" in *"white,white,white@$OTHER"*) ;; *) fail "with anarchy off the pouch bind did not keep the other owner: $pouch_comp" ;; esac
+ctl screen | jq -e '.screen != "container"' >/dev/null || { ctl close; }
+
+echo "== anarchy: flipped on disk, the pouch bind strips the other owner and the chest keeps it =="
+sed -i 's/^anarchyMode=false/anarchyMode=true/' "$CFG"
+grep -q '^anarchyMode=true' "$CFG" || fail "could not flip anarchyMode in $CFG: $(cat "$CFG")"
+ctl wait 100
+ctl command "clear @s enderstorage:ender_pouch" >/dev/null
+ctl wait 4
+ctl give enderstorage:ender_pouch 1
+ctl wait 4
+ctl select enderstorage:ender_pouch
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 27.5 64 2.5"
+ctl wait 6
+ctl key shift down
+ctl wait 10
+ctl interact 28 64 0
+ctl wait 8
+ctl key shift up
+ctl wait 4
+pouch_comp=$(ctl inventory | jq -r '[.hotbar[] | select(.item == "enderstorage:ender_pouch")] | first | .components // ""')
+echo "  pouch components after the flip: $pouch_comp"
+case "$pouch_comp" in *"white,white,white"*) ;; *) fail "the anarchy bind is not colours-only: $pouch_comp" ;; esac
+case "$pouch_comp" in *"@"*) fail "the anarchy bind still carries an owner: $pouch_comp" ;; *) ;; esac
+ctl screen | jq -e '.screen != "container"' >/dev/null || { ctl close; }
+# The bind strips only the pouch's copy: the chest is still the other's.
+expect_info 28 64 0 "owner $OTHER"
+
+echo "== anarchy: breaking the owned chest drops it colours-only plus the diamond =="
+ctl command "gamemode survival" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 4
+ctl give minecraft:diamond_pickaxe 1
+ctl wait 4
+ctl select minecraft:diamond_pickaxe
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 27.5 64 2.5"
+ctl wait 6
+break_out=$(ctl break 28 64 0)
+echo "  break reply: $break_out"
+jq -e '.drops["enderstorage:ender_chest"] == 1 and .drops["minecraft:diamond"] == 1' <<<"$break_out" >/dev/null \
+    || fail "the anarchy break reply does not name one chest and one diamond: $break_out"
+ctl wait 12
+drops=$(ctl entities 6 minecraft:item)
+inv_now=$(ctl inventory)
+ground_plain=$(jq '[.entities[] | select(.item.item == "enderstorage:ender_chest" and ((.item.components // "") | contains("@") | not))] | length' <<<"$drops")
+ground_owned=$(jq '[.entities[] | select(.item.item == "enderstorage:ender_chest" and ((.item.components // "") | contains("@")))] | length' <<<"$drops")
+inv_chests_plain=$(jq '([(.hotbar // [])[], (.main // [])[]] | map(select(. != null and .item == "enderstorage:ender_chest" and ((.components // "") | contains("@") | not))) | length)' <<<"$inv_now")
+inv_chests_owned=$(jq '([(.hotbar // [])[], (.main // [])[]] | map(select(. != null and .item == "enderstorage:ender_chest" and ((.components // "") | contains("@")))) | length)' <<<"$inv_now")
+ground_diamonds=$(jq '[.entities[] | select(.item.item == "minecraft:diamond") | .item.count] | add // 0' <<<"$drops")
+inv_diamonds=$(jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "minecraft:diamond") | .count ] | add // 0' <<<"$inv_now")
+echo "  anarchy break drops: chest plain ground=$ground_plain inv=$inv_chests_plain, chest owned ground=$ground_owned inv=$inv_chests_owned, diamonds ground=$ground_diamonds inv=$inv_diamonds"
+[ $((ground_owned + inv_chests_owned)) = 0 ] || fail "the anarchy break dropped an owned chest item: ground=$ground_owned inv=$inv_chests_owned ($drops)"
+[ $((ground_plain + inv_chests_plain)) -ge 1 ] || fail "the anarchy break dropped no colours-only chest item: $drops / $(jq -c '{hotbar,main}' <<<"$inv_now")"
+[ $((ground_diamonds + inv_diamonds)) -ge 1 ] || fail "the anarchy break dropped no personal-item diamond beside the chest"
+ctl command "gamemode creative" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 4
+
 echo "== the store file exists and survives a relaunch =="
 STORE="$SCRATCH/saves/$WORLD/enderstorage/frequencies.dat"
 [ -s "$STORE" ] || fail "missing store file $STORE"
@@ -717,5 +819,5 @@ has 0 64 0 minecraft:diamond 5
 expect_info 18 64 0 "minecraft:water 4000 mB"
 expect_info 20 64 0 "minecraft:water 3000 mB"
 
-echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), a diamond made a chest personal (one diamond consumed, owner in its info) with its own store on the same colours, an owned-bound pouch listed the owned store's iron while a public pouch on the same colours did not, two owned tanks shared the owned 4,000 mB while the public white tank kept its own, a sneaking diamond click detached to colours-only and returned the diamond, and both store files survived a relaunch"
+echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), a diamond made a chest personal (one diamond consumed, owner in its info) with its own store on the same colours, an owned-bound pouch listed the owned store's iron while a public pouch on the same colours did not, two owned tanks shared the owned 4,000 mB while the public white tank kept its own, a sneaking diamond click detached to colours-only and returned the diamond, the registered config defaulted anarchyMode=false and a pouch bind kept another player's owner until the file was flipped to true on disk, after which the bind was colours-only (the chest keeping its owner) and breaking that owned chest dropped it colours-only plus one diamond, and both store files survived a relaunch"
 exit 0

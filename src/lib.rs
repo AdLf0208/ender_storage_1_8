@@ -31,11 +31,13 @@
 //! | `server_stopping` (v1) | [`Mod::server_stopping`] |
 //! | `register_commands` (8) | [`Mod::register_commands`] |
 //! | `perform_command` (8) | [`Mod::run_mod_command`] |
+//! | config file (gap 9, anarchyMode only) | `register_configs` + `config_loading`/`config_reloading` → `support::register_config` / `support::config_loaded` |
 pub mod runtime;
 pub mod support;
 
 use mod_api::{
-    self, ComponentTypesEvent, Flow, Hooks, RegisterCommandsEvent, Registrar, RegistrationContext,
+    self, ComponentTypesEvent, ConfigLoadingEvent, ConfigReloadingEvent, Flow, Hooks,
+    RegisterCommandsEvent, RegisterConfigsEvent, Registrar, RegistrationContext,
     RunModCommandEvent, ServerHost, ServerStoppingEvent, ServerTickEvent, WorldLifecycleEvent,
 };
 
@@ -139,5 +141,22 @@ impl Hooks for Mod {
     /// A pouch menu closed: forget its window.
     fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
         support::on_menu_closed(host, event);
+    }
+
+    /// Declare `config/enderstorage.cfg` (upstream's `./config/EnderStorage.cfg`):
+    /// the game writes the defaults when the file is missing. Only
+    /// `anarchyMode` is carried (gap 9 remainder stays open).
+    fn register_configs(&self, _host: mod_api::HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
+        support::register_config(event);
+    }
+
+    /// The registered config was read: keep its switches.
+    fn config_loading(&self, _host: mod_api::HostSide<'_>, event: &mut ConfigLoadingEvent<'_>) {
+        support::config_loaded(event.config);
+    }
+
+    /// The config file changed on disk: apply the new switches.
+    fn config_reloading(&self, _host: mod_api::HostSide<'_>, event: &mut ConfigReloadingEvent<'_>) {
+        support::config_loaded(event.config);
     }
 }

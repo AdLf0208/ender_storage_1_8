@@ -24,18 +24,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mod_api::{
     BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTicksEvent, BlockPart,
     BlockState, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component,
-    Compound, FLUIDS, Flow, FluidIdentity, FluidResource, FluidStack, GameMode, Hand, Host,
-    HostSide, HostTransaction, Identifier, InteractionResult, ItemKey, ItemPlace, ItemResource,
-    ItemStack, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking,
-    ModContainer, ModFluidTanks, PlayerRef, Registrar, RunModCommandEvent, ServerHost,
-    ServerTickEvent, ServerTickPhase, Tag, Text, Transaction, WorldLifecycleEvent, WorldPhase,
+    Compound, Config as ModConfig, ConfigFile, ConfigKind, FLUIDS, Flow, FluidIdentity,
+    FluidResource, FluidStack, GameMode, Hand, Host, HostSide, HostTransaction, Identifier,
+    InteractionResult, ItemKey, ItemPlace, ItemResource, ItemStack, LevelRef, MenuClickedEvent,
+    MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking, ModContainer, ModFluidTanks, PlayerRef,
+    RegisterConfigsEvent, Registrar, RunModCommandEvent, ServerHost, ServerTickEvent,
+    ServerTickPhase, Tag, Text, Transaction, WorldLifecycleEvent, WorldPhase,
 };
 
 use crate::runtime::{
     BUCKET, Band, Colour, Frequency, PouchMove, SLOTS, Slot, StackShape, Store, TANK_CAPACITY,
-    Tank, TankStore, bucket_swap, commit, commit_tank, gather_amounts, may_read,
-    outside_throw_amount, personal_action, pouch_click, switch, switch_tank, sync, sync_tank,
-    tank_write,
+    Tank, TankStore, anarchy_mode, broken_drop_frequency, bucket_swap, commit, commit_tank,
+    gather_amounts, may_read, outside_throw_amount, personal_action, pouch_bind_frequency,
+    pouch_click, switch, switch_tank, sync, sync_tank, tank_write,
 };
 
 /// The chest block and its item; the tank block and its item (each pair shares one id).
@@ -48,9 +49,24 @@ const TANK_ITEM: &str = "enderstorage:ender_tank";
 const POUCH: &str = "enderstorage:ender_pouch";
 /// Upstream's configured personal item (default `minecraft:diamond`): a click
 /// with one on a chest or tank makes its frequency personal, and sneaking
-/// with one detaches it again. The config file itself is not carried (gap 9),
-/// so the default is baked.
+/// with one detaches it again. The `personalItem` config key itself is not
+/// carried (gap 9 remainder), so the default is baked.
 const PERSONAL_ITEM: &str = "minecraft:diamond";
+/// The registered config file (`config/enderstorage.cfg`, upstream's
+/// `./config/EnderStorage.cfg` path): the game writes `DEFAULT_CONFIG`
+/// there when it is missing and hands the text back at `config_loading`.
+pub const CONFIG_FILE: &str = "enderstorage.cfg";
+/// The config text written when the file is missing: upstream's defaults
+/// for the one key this port carries (`anarchyMode=false`). The file syntax
+/// is the port's `key=value` text, not upstream's CCL category format (the
+/// parser also accepts the `B:` spelling); the other upstream keys
+/// (`personalItem`, `item_storage_size`, ...) are not carried (gap 9).
+const DEFAULT_CONFIG: &str = "\
+# EnderStorage settings. anarchyMode: when true, chests and tanks lose
+# their personal owner when broken (an extra diamond drops) and a pouch
+# bound to another player's chest takes the public frequency.
+anarchyMode=false
+";
 /// `Inventory`'s off-hand slot (`player_inventory_slots`' numbers).
 const OFF_HAND: u32 = 40;
 
@@ -435,6 +451,9 @@ struct Core {
     /// the menu's last committed slots (the snapshot its next commit merges
     /// against, as a chest's tick does).
     pouches: HashMap<(u128, i32), PouchMenu>,
+    /// Anarchy mode from `config/enderstorage.cfg` (upstream default false,
+    /// until `config_loading` hands the file back).
+    anarchy: bool,
     dirty: bool,
     tanks_dirty: bool,
     ticks: u64,
@@ -453,6 +472,7 @@ impl Default for Core {
             mirrors: BTreeMap::new(),
             broken: HashMap::new(),
             pouches: HashMap::new(),
+            anarchy: false,
             dirty: false,
             tanks_dirty: false,
             ticks: 0,
@@ -468,6 +488,32 @@ static CORE: Mutex<Option<Core>> = Mutex::new(None);
 
 fn core() -> std::sync::MutexGuard<'static, Option<Core>> {
     CORE.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Declare `config/enderstorage.cfg` as this mod's COMMON config (upstream's
+/// single `./config/EnderStorage.cfg`): the game writes the defaults there
+/// when the file is missing (NeoForge's `registerConfig`).
+pub fn register_config(event: &mut RegisterConfigsEvent<'_>) {
+    event
+        .configs
+        .push(ModConfig::new("enderstorage", ConfigKind::Common, DEFAULT_CONFIG).file(CONFIG_FILE));
+}
+
+/// A registered config was read or re-read: keep this mod's file switches.
+/// Every mod hears every config, so check both the mod id and the file.
+pub fn config_loaded(file: &ConfigFile) {
+    if file.mod_id != "enderstorage" || file.file != CONFIG_FILE {
+        return;
+    }
+    let parsed = anarchy_mode(&file.text);
+    let mut guard = core();
+    guard.get_or_insert_with(Core::default).anarchy = parsed;
+}
+
+/// Whether anarchy mode is currently in force (the upstream default, false,
+/// until the game hands the config file back).
+fn anarchy() -> bool {
+    core().as_ref().is_some_and(|state| state.anarchy)
 }
 
 /// A uid for a block entity, unique across a save: the time and a counter.
@@ -853,8 +899,8 @@ impl BlockEntityPart for TankEntity {
 
 /// The pouch's item Part: upstream `ItemEnderPouch.use` (open its frequency's
 /// inventory, unless sneaking) and `onItemUseFirst` (sneak-use on an ender
-/// chest binds the pouch to that chest's frequency, owner included; the
-/// anarchy-mode strip for another player's frequency is the recorded gap).
+/// chest binds the pouch to that chest's frequency; in anarchy mode another
+/// player's owner is stripped first, `runtime::pouch_bind_frequency`).
 pub struct Pouch;
 
 #[mod_api::horizon_part]
@@ -923,7 +969,7 @@ impl mod_api::ItemPart for Pouch {
         }
         let entity = our_entity(&*host, level, pos, BLOCK)?;
         let data = entity.data(&*host)?;
-        let frequency = read_frequency(&data);
+        let frequency = pouch_bind_frequency(read_frequency(&data), anarchy(), event.click.player);
         let (slot, mut stack) = holding_stack(host, player, POUCH)?;
         if !write_stack_frequency(&mut stack, frequency) {
             return None;
@@ -1741,6 +1787,9 @@ pub fn loot_drops(host: &mut dyn ServerHost, event: &mut mod_api::LootDropsEvent
     let Some(frequency) = frequency else {
         return;
     };
+    // Anarchy mode (upstream `createItem`/`getDrops`): the item carries the
+    // colours only, and an owned frequency drops one personal item beside it.
+    let (frequency, drop_personal) = broken_drop_frequency(frequency, anarchy());
     let Some(key) = Identifier::parse(item_id)
         .ok()
         .and_then(|id| host.item_key(&id))
@@ -1756,6 +1805,14 @@ pub fn loot_drops(host: &mut dyn ServerHost, event: &mut mod_api::LootDropsEvent
     let name = stack.item().id(&*host);
     event.drops.retain(|drop| drop.item().id(&*host) != name);
     event.drops.push(stack);
+    if drop_personal
+        && let Some(key) = Identifier::parse(PERSONAL_ITEM)
+            .ok()
+            .and_then(|id| host.item_key(&id))
+        && let Some(personal) = ItemStack::new(key, 1)
+    {
+        event.drops.push(personal);
+    }
 }
 
 /// A chest or tank placed from an item takes that item's frequency; the block entity's first tick
