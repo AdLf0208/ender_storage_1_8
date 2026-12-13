@@ -1148,18 +1148,178 @@ Built against SDK `11cd443` / mixins `e59da909` for 26.3.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
 
+## Owned (personal) frequencies (0.2.7, 2026-12-13, pin `11cd443`)
+
+**Gate first (GREEN with per-part deviations/blocked):**
+`ports/_shared/evidence/enderstorage/ownedfrequencies/gate.log`. Jar
+semantics (javap on the 2.13.0 jar): `Frequency` is a record
+(left, middle, right, owner UUID, ownerName) whose equality includes the
+owner, so an owned frequency and the public frequency on the same colours
+are different store keys; `withOwner(player)` sets uuid+name,
+`withoutOwner()` clears both, colour changes preserve the owner. Assign is
+the selection-button sub-hit (subHit 4) with the configured personal item
+(default `minecraft:diamond`) held on an unowned block (consumes one,
+creative keeps it); detach is the same button sneaking on an owned block
+(returns the personal item, no held-item or identity check). A pouch
+sneak-bound to a chest copies the chest's whole frequency (the
+anarchy-mode strip for another player's frequency is config-gated, default
+off); placement and drops carry the frequency as-is at the default.
+Pin surfaces per part: `right_click_block` + `BlockClick.player` (the
+acting uuid), `PlayerRef::is_secondary_use_active` (measured true under a
+persistent shift press), the frequency component and both BTreeMap stores
+as keys, `queue_frequency` + the tick switch, `give_stack`. Blocked parts:
+`blocked(selection-subhit-region)` (upstream's SubHit 4 comes from
+CodeChickenLib's raytracer, absent from jar and pin; the whole-block
+diamond click stands in, as the dye next-band cycle stands in for pads 1-3)
+and `blocked(no-config-surface)` for the anarchy-mode parts (the port
+carries no config file, gap 9; the upstream default false is baked).
+Deviation: `ownerName` is not stored (the pin's `PlayerRef::name` exists,
+but `Frequency` is the Copy store key; the uuid is the identity upstream
+keys on too, and `has_owner` here is uuid-presence).
+
+**TDD red first:** `ownedfrequencies/red-unit.log` — 16 missing-symbol
+errors for `with_owner`/`without_owner`/`has_owner`/`personal_action`/the
+owner field. Green: `ownedfrequencies/unit2.log`, **59 passed** (55 before
++ 4: owner text round-trip and label, the assign/detach matrix, owned vs
+public item-store and tank-store distinction with file round-trips).
+
+**Implementation:**
+
+- `runtime.rs`: `Frequency.owner: Option<u128>` in the record equality and
+  both store keys; text form unchanged for public frequencies
+  (`left,middle,right`), owned appends `@<uuid as 32 hex>` (store files,
+  tank file, block-entity compound and the item component all carry it
+  through the one codec); `with_owner`/`without_owner`/`has_owner`/
+  `with_colours`; `personal_action` (sneak+personal on owned detaches,
+  personal on unowned assigns sneak or not — upstream's fallthrough —
+  anything else is not the button).
+- `support.rs`: `personal_click` in `right_click_block` for chest and tank
+  — diamond in hand only (so a sneaking pouch bind can never detach),
+  queues the switch for the next tick, consumes one diamond on assign
+  (creative keeps it), gives one back on detach, action-bar readout. The
+  dye click already preserves the owner through `Frequency::with`; the
+  `freq held` and `freq <pos>` commands now recolour through
+  `with_colours`, so they keep the owner too. `/enderstorage info` prints
+  the owner uuid for a personal frequency. Pouch bind/open, placement and
+  drops carry the owned frequency through the existing component paths.
+- `tools/e2e.sh`: owned legs before the relaunch section (below).
+  Manifest description and README updated (they said owned frequencies
+  were not ported); version bumped to 0.2.7.
+
+**In-game proof (launcher-built game `native-11cd443-93aa04e2563b`,
+`ownedfrequencies/e2e-default.log`, PASS + EXIT:0; owner uuid below is
+this run's player):**
+
+- Assign: survival diamond click on a fresh white chest consumed one
+  diamond (`diamonds around the assign click: 4 -> 3`, inventory_change
+  `minecraft:diamond:-1`); `info(24,64,0)` read `Ender Chest: white /
+  white / white (owner 92e6929a00c0362a9283a73e1513fe86)`. The owned store
+  started empty (`has(24,64,0) minecraft:diamond x0`) while the public
+  white chest A still held its 5 diamonds; 7 iron ingots deposited in the
+  owned chest read back there and nowhere public (`has(0,64,0)
+  minecraft:iron_ingot x0`).
+- Pouch: sneak-bind to the owned chest wrote component
+  `white,white,white@92e6929a00c0362a9283a73e1513fe86` (parsed from
+  `ctl inventory`), opened no menu and left the chest owned; the bound
+  pouch screen listed `iron_ingot x7 slot 300` and no diamonds. A fresh
+  public pouch on the same colours listed the public store
+  (`diamond x5 slot 300`, `gold_ingot x3 slot 301`) and no iron.
+- Tank: diamond assign on a white tank (one diamond consumed, info names
+  the same owner), stocked 4000 mB through its compound; a second owned
+  tank read `minecraft:water 4000 mB, 4000 mB in the store` with the same
+  owner, while the public white tank read no owner and its own
+  `3000 mB in the store`. `tanks.dat` carries the owned line
+  `t white,white,white@92e6929a00c0362a9283a73e1513fe86 minecraft:water 4000`.
+- Detach: sneaking diamond click returned the diamond (inventory
+  `minecraft:diamond:1`, count 1 -> 2); info read colours-only with no
+  owner; the chest listed the public store again (`diamond x5`, iron 0);
+  a pouch sneak-bound after the detach carried exactly
+  `white,white,white` (no `@`) and listed the public store's diamonds and
+  gold, no iron.
+- Same run: every chest, tank, pouch, bug-1/bug-2 and cauldron leg stays
+  green; the tank-fill pin gap still asserts verbatim.
+- SELFTEST (`ownedfrequencies/e2e-selftest.log`, FAIL + EXIT:1):
+  `FAIL: expected an empty container at 4,64,0; got [{"count":5,"item":"minecraft:diamond"}]`.
+- Unmodded control (`ownedfrequencies/e2e-control.log`, PASS + EXIT:0):
+  `Unknown block type 'enderstorage:ender_chest'` / `ender_tank`,
+  `give reply: {"error":"unknown item enderstorage:ender_pouch"}`,
+  pouches=0; its SELFTEST ends FAIL + EXIT:1
+  (`e2e-control-selftest.log`).
+- Dialect (`ownedfrequencies/e2e-dialect.log`, PASS + EXIT:0; SELFTEST
+  FAIL + EXIT:1 in `e2e-dialect-selftest.log`): static 26.3 ok including
+  the pouch recipe, and the ender_chest recipe crafts in game.
+- Vision: none — headless/offscreen runs, no screenshot taken, no visual
+  claim. Assertions are parsed `ctl screen`/`inventory`/`container`/`info`
+  replies with the public-pouch and public-tank differentials.
+
+| owned-frequency family | result |
+|---|---|
+| diamond click assigns owner (component/info carry uuid, one consumed) | tested (info owner hex, `4 -> 3`) |
+| owned chest store diverges from public on same colours | tested (iron x7 owned only, diamonds x5 public only) |
+| owned-bound pouch lists owned store; public pouch same colours does not | tested (component `@uuid` parsed; screens exact) |
+| owned tank pair shares owned fluid; public tank does not | tested (4000 mB both owned, public 3000, no owner) |
+| sneak-detach to colours-only (diamond returned, pouch rebind colours-only) | tested (count 1 -> 2, component `white,white,white` exact) |
+| place a block from an owned item / break drop carries owner | not asserted this slice — same component/queue path as the tested public placement and drop legs |
+| ownerName tooltip line | `not ported` — uuid only (deviation above) |
+| anarchy mode (pouch strip, break strip + diamond drop) | `blocked(no-config-surface)` — default false baked, gap 9 |
+| exact selection-button sub-hit; empty-hand sneak detach | `blocked(selection-subhit-region)` — whole-block diamond gesture instead |
+| unmodded control refuses the ids | tested (`tools/e2e-control.sh`, see slice report) |
+
+**Ladder** (evidence in `ports/_shared/evidence/enderstorage/ownedfrequencies/`;
+compile steps forwarded with `BUILD_LOCAL` unset, except fmt: the forwarded
+`cargo fmt --check` failed EXIT:1 on style (`fmt.log`), so the fix landed by
+scoped-local `cargo fmt` — remote pull excludes `*.rs` — and the forwarded
+check is green after (`fmt2.log`); launcher build and e2e legs scoped-local
+after logged forwarded failures: launcher script not found on the far box
+EXIT:127 (`launcher-forwarded.log`), e2e missing far-box `horizon-ctl`
+EXIT:1 (`e2e-forwarded.log`)):
+
+| Step | Result |
+|---|---|
+| unit | `cargo test --offline`: **59 passed**, EXIT:0 (`unit2.log`) |
+| format | `cargo fmt --check`: EXIT:0 forwarded (`fmt2.log`) |
+| clippy | `cargo clippy --all-targets --offline -- -D warnings`: EXIT:0 (`clippy.log`) |
+| package | `rm -f Cargo.lock && cargo horizon-mod build` twice: byte-identical (`build1.log`, `build2.log`, CMP_IDENTICAL) |
+| registry check | `cargo horizon-mod check enderstorage.hmod`: 0.2.7 native-1/11cd443…/e59da909…, EXIT:0 (`check.log`) |
+| fits | `… fits … --build 11cd443…`: `11cd443 made for`, EXIT:0 (`fits.log`) |
+| verify | `verify-sdk-package.py enderstorage`: **1/1**, 59 tests (`verify.log`) |
+| dialect (static) | `check_261_dialect.py enderstorage.hmod`: EXIT:0 (`dialect-static.log`) |
+| in game | default PASS + EXIT:0 (`e2e-default.log`); SELFTEST FAIL + EXIT:1; control PASS/FAIL pair; dialect PASS/FAIL pair (all in `ownedfrequencies/`) |
+
+Package 0.2.7: **67,057 B**, SHA-256
+`b03189b4ef78da384b06d962902e742c5b3d6e9488bdd741a2699ace2c59f74e`, 25 entries,
+no packed `Cargo.lock`.
+
+Gap 3 is closed except: the anarchy-mode parts
+(`blocked(no-config-surface)`), the ownerName tooltip/storage deviation,
+and the exact selection-button region (`blocked(selection-subhit-region)`;
+empty-hand sneak detach rides on it). All other gaps stay open: no
+sub-hit dye pads (gap 4), faithful grid crafting (gap 6), tank fill by a
+full bucket (pin gap), custom renderer/lid, config file and store size
+(gap 9), pouch quick-craft drag. Nothing was published in this slice.
+
+Changelog (0.2.7): Personal (owned) frequencies are ported. Clicking a
+diamond on an ender chest or tank makes its frequency personal to that
+player (the diamond is consumed, creative keeps it): the frequency
+component, block entity, info readout and both store files carry the owner
+uuid, and the owned store is separate from the public store on the same
+colours for chests, tanks and pouches alike. Sneak-clicking with a diamond
+detaches it again, returning the diamond and the public store. Recolouring
+(a dye click or /enderstorage freq) keeps the owner. Built against SDK
+11cd443 / mixins e59da909 for 26.3.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
 ## Next slice
 
-Owned (personal) frequencies (notes gap 3, verbatim: "Personal (owned)
-frequencies deferred. The owner/ownerName part of upstream's Frequency (the
-diamond personal item, sneak to detach) is not modelled; frequencies are
-the three colours only."). Fits the machines tier (same frequency store,
-chest/tank/pouch surfaces now all bind colours). Gate first: jar semantics
-for the personal item and owner fields cited, and re-grep the 11cd443 SDK
-for the component/store-key surfaces needed; stop as blocked(symbol) per
-part if any is missing. Proof assertion: make a frequency owned by the
-player (component carries the owner), assert the owned chest/tank/pouch
-bound to it lists the owned store's items and a public (unowned) pouch on
-the same colours does not, sneak-detach returns the pouch to colours-only,
-and the unmodded control refuses the ids — each on parsed ctl replies with
-a SELFTEST inversion.
+The three dye pads (notes gap 4): gate first on whether the pin's
+`BlockHit.point` (present at 11cd443) can address upstream's three wool-pad
+sub-hits faithfully — upstream's SubHit 1..3 regions come from
+CodeChickenLib's raytracer, which is in neither the jar nor the pin, so
+expect `blocked(dye-pad-subhit-region)` unless the pad geometry can be
+recovered from the block model itself. If blocked, the next gateable
+family is the config file (gap 9) carrying `anarchyMode`, which unblocks
+the anarchy parts of owned frequencies. Proof assertion for pads: aim at
+one pad of a chest, click a dye, assert only that band changed (parsed
+info) and exactly one dye was consumed, next-band cycle as the
+counterfactual.

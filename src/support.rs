@@ -34,7 +34,8 @@ use mod_api::{
 use crate::runtime::{
     BUCKET, Band, Colour, Frequency, PouchMove, SLOTS, Slot, StackShape, Store, TANK_CAPACITY,
     Tank, TankStore, bucket_swap, commit, commit_tank, gather_amounts, may_read,
-    outside_throw_amount, pouch_click, switch, switch_tank, sync, sync_tank, tank_write,
+    outside_throw_amount, personal_action, pouch_click, switch, switch_tank, sync, sync_tank,
+    tank_write,
 };
 
 /// The chest block and its item; the tank block and its item (each pair shares one id).
@@ -45,6 +46,11 @@ const TANK_ITEM: &str = "enderstorage:ender_tank";
 /// The pouch item: one per player (`stacksTo(1)` upstream), carrying the same
 /// frequency component as the chest and tank items.
 const POUCH: &str = "enderstorage:ender_pouch";
+/// Upstream's configured personal item (default `minecraft:diamond`): a click
+/// with one on a chest or tank makes its frequency personal, and sneaking
+/// with one detaches it again. The config file itself is not carried (gap 9),
+/// so the default is baked.
+const PERSONAL_ITEM: &str = "minecraft:diamond";
 /// `Inventory`'s off-hand slot (`player_inventory_slots`' numbers).
 const OFF_HAND: u32 = 40;
 
@@ -208,7 +214,8 @@ fn stacks(host: &dyn Host, items: &[Option<StoredItem>]) -> Vec<Option<ItemStack
 // The frequency component
 // ---------------------------------------------------------------------------
 
-/// The `enderstorage:frequency` component: the three colours as `left,middle,right`.
+/// The `enderstorage:frequency` component: the three colours as
+/// `left,middle,right`, plus `@<owner uuid>` for a personal frequency.
 struct FrequencyTag;
 
 impl Component for FrequencyTag {
@@ -846,8 +853,8 @@ impl BlockEntityPart for TankEntity {
 
 /// The pouch's item Part: upstream `ItemEnderPouch.use` (open its frequency's
 /// inventory, unless sneaking) and `onItemUseFirst` (sneak-use on an ender
-/// chest binds the pouch to that chest's frequency). Owned frequencies are
-/// the recorded gap 3; a pouch here carries colours only.
+/// chest binds the pouch to that chest's frequency, owner included; the
+/// anarchy-mode strip for another player's frequency is the recorded gap).
 pub struct Pouch;
 
 #[mod_api::horizon_part]
@@ -1805,9 +1812,16 @@ pub fn right_click(host: HostSide<'_>, event: &mut mod_api::RightClickBlockEvent
         .and_then(|state| block_kind(&*server, state));
     let claimed = match here {
         // The bucket's own use (`fill_bucket`) swaps it; this click only claims the tank so no
-        // menu opens and nothing is poured.
-        Some(Kind::Tank) => bucket_click(&*server, &held),
-        Some(Kind::Chest) => dye_click(server, player, level, pos, &held),
+        // menu opens and nothing is poured. A diamond is the tank's personal
+        // click instead (assign/detach), never a bucket claim.
+        Some(Kind::Tank) => {
+            bucket_click(&*server, &held)
+                || personal_click(server, player, level, pos, &held, click.player, TANK)
+        }
+        Some(Kind::Chest) => {
+            personal_click(server, player, level, pos, &held, click.player, BLOCK)
+                || dye_click(server, player, level, pos, &held)
+        }
         None => false,
     };
     if claimed {
@@ -2059,6 +2073,73 @@ fn held(host: &dyn ServerHost, player: PlayerRef) -> Option<(u32, ItemStack)> {
         .map(|(_, stack)| (slot, stack))
 }
 
+/// A click with the personal item (a diamond) on a chest or tank: assign the
+/// frequency to the clicking player, or — sneaking — detach it back to the
+/// public frequency, returning the diamond. The change is queued for the
+/// block entity's next tick, which commits the old frequency and adopts the
+/// new one's store (the placement path). Whether the click is the button's.
+/// Upstream this is the selection-button sub-hit; the pin has no sub-hit, so
+/// the whole-block diamond click stands in (and the diamond is required for
+/// detach too, so a sneaking pouch bind can never detach by accident).
+fn personal_click(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    pos: [i32; 3],
+    held_stack: &ItemStack,
+    owner: u128,
+    block_id: &str,
+) -> bool {
+    if held_stack.item().id(&*host) != PERSONAL_ITEM {
+        return false;
+    }
+    let Some(entity) = our_entity(&*host, level, pos, block_id) else {
+        return false;
+    };
+    let Some(data) = entity.data(&*host) else {
+        return false;
+    };
+    let frequency = read_frequency(&data);
+    let sneaking = player.is_secondary_use_active(&*host).unwrap_or(false);
+    let Some(updated) = personal_action(frequency, true, sneaking, owner) else {
+        return false;
+    };
+    queue_frequency(host, pos, updated);
+    if updated.has_owner() {
+        consume_held(host, player);
+        let _ = player.action_bar(
+            host,
+            Text::literal(format!("EnderStorage: {} (personal)", updated.label())),
+        );
+    } else {
+        give_personal_item(host, player);
+        let _ = player.action_bar(
+            host,
+            Text::literal(format!(
+                "EnderStorage: {} (personal detached)",
+                updated.label()
+            )),
+        );
+    }
+    true
+}
+
+/// Give the player one personal item back (a detach returns the diamond).
+/// `give_stack` is vanilla's add (a matching stack, an empty slot, then the
+/// player's feet), so the diamond is never lost even with a full inventory.
+fn give_personal_item(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let Some(key) = Identifier::parse(PERSONAL_ITEM)
+        .ok()
+        .and_then(|id| host.item_key(&id))
+    else {
+        return false;
+    };
+    let Some(stack) = ItemStack::new(key, 1) else {
+        return false;
+    };
+    player.give_stack(host, stack).is_ok()
+}
+
 /// A dye click on a chest: commit what it held to the old frequency, take the new one, set the next
 /// band, consume one dye and show the colours. Whether the click is the chest's.
 fn dye_click(
@@ -2216,6 +2297,11 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                 );
                 return Flow::Cancel;
             }
+            // A recolour keeps the owner (upstream withColours): only the
+            // colours of an owned stack's frequency change.
+            let frequency = stack_frequency(&stack).map_or(frequency, |current| {
+                current.with_colours(frequency.left, frequency.middle, frequency.right)
+            });
             if !write_stack_frequency(&mut stack, frequency) {
                 say(host, "Could not set the frequency.");
                 return Flow::Cancel;
@@ -2263,6 +2349,15 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                 say(host, "No Ender Chest or Ender Tank there.");
                 return Flow::Cancel;
             }
+            // A recolour keeps the block's owner (upstream withColours, as
+            // the dye pads do); detach is the sneaking diamond click.
+            let current = our_entity(&*host, level, pos, BLOCK)
+                .or_else(|| our_entity(&*host, level, pos, TANK))
+                .and_then(|entity| entity.data(&*host))
+                .map(|data| read_frequency(&data));
+            let frequency = current.map_or(frequency, |current| {
+                current.with_colours(frequency.left, frequency.middle, frequency.right)
+            });
             queue_frequency(host, pos, frequency);
             say(
                 host,

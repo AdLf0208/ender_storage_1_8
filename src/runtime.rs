@@ -100,20 +100,26 @@ impl Colour {
     }
 }
 
-/// A frequency: the three wool colours, left to right.
+/// A frequency: the three wool colours, left to right, and the optional
+/// personal owner (upstream's `owner` UUID; `ownerName` is not carried, see
+/// the notes). Equality includes the owner, as upstream's record does, so an
+/// owned frequency is a different store from the public one on the same
+/// colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Frequency {
     pub left: Colour,
     pub middle: Colour,
     pub right: Colour,
+    pub owner: Option<u128>,
 }
 
 impl Frequency {
-    /// `new Frequency()` upstream: white on white on white.
+    /// `new Frequency()` upstream: white on white on white, unowned.
     pub const DEFAULT: Frequency = Frequency {
         left: Colour::White,
         middle: Colour::White,
         right: Colour::White,
+        owner: None,
     };
 
     pub fn new(left: Colour, middle: Colour, right: Colour) -> Self {
@@ -121,12 +127,57 @@ impl Frequency {
             left,
             middle,
             right,
+            owner: None,
         }
     }
 
-    /// Parse the store's/component's `left,middle,right` text.
+    /// This frequency made personal to `owner` (upstream `withOwner`).
+    pub fn with_owner(self, owner: u128) -> Frequency {
+        Frequency {
+            owner: Some(owner),
+            ..self
+        }
+    }
+
+    /// This frequency back to public (upstream `withoutOwner`).
+    pub fn without_owner(self) -> Frequency {
+        Frequency {
+            owner: None,
+            ..self
+        }
+    }
+
+    /// Whether this frequency is personal. Upstream also requires the owner
+    /// name; the port keys on the uuid alone (recorded deviation).
+    pub fn has_owner(self) -> bool {
+        self.owner.is_some()
+    }
+
+    /// The three colours replaced, the owner kept (upstream `withColours`).
+    pub fn with_colours(self, left: Colour, middle: Colour, right: Colour) -> Frequency {
+        Frequency {
+            left,
+            middle,
+            right,
+            ..self
+        }
+    }
+
+    /// Parse the store's/component's `left,middle,right` text, with an
+    /// optional `@<owner uuid as 32 hex digits>` suffix for a personal
+    /// frequency. The public form is unchanged.
     pub fn parse(text: &str) -> Option<Frequency> {
-        let mut parts = text.split(',');
+        let (colours, owner) = match text.split_once('@') {
+            Some((colours, hex)) => {
+                let hex = hex.trim().replace('-', "");
+                if hex.len() != 32 {
+                    return None;
+                }
+                (colours, Some(u128::from_str_radix(&hex, 16).ok()?))
+            }
+            None => (text, None),
+        };
+        let mut parts = colours.split(',');
         let left = Colour::from_name(parts.next()?)?;
         let middle = Colour::from_name(parts.next()?)?;
         let right = Colour::from_name(parts.next()?)?;
@@ -137,27 +188,38 @@ impl Frequency {
             left,
             middle,
             right,
+            owner,
         })
     }
 
-    /// The `left,middle,right` text the store file and the item component use.
+    /// The `left,middle,right` text the store file and the item component
+    /// use; an owned frequency appends `@<owner uuid as 32 hex digits>`.
     pub fn text(self) -> String {
-        format!(
+        let colours = format!(
             "{},{},{}",
             self.left.name(),
             self.middle.name(),
             self.right.name()
-        )
+        );
+        match self.owner {
+            Some(owner) => format!("{colours}@{owner:032x}"),
+            None => colours,
+        }
     }
 
-    /// A player-facing label (`red / white / blue`).
+    /// A player-facing label (`red / white / blue`), with the owner uuid
+    /// appended for a personal frequency.
     pub fn label(self) -> String {
-        format!(
+        let colours = format!(
             "{} / {} / {}",
             self.left.name(),
             self.middle.name(),
             self.right.name()
-        )
+        );
+        match self.owner {
+            Some(owner) => format!("{colours} (owner {owner:032x})"),
+            None => colours,
+        }
     }
 
     pub fn band(self, band: Band) -> Colour {
@@ -183,6 +245,30 @@ impl Frequency {
                 ..self
             },
         }
+    }
+}
+
+/// What a click with the personal item on a chest or tank does to its
+/// frequency (upstream's selection-button branch in
+/// `BlockEnderStorage.useItemOn`): sneaking with the personal item on an
+/// owned frequency detaches it; the personal item on an unowned frequency
+/// assigns it to `owner` (sneaking or not — upstream falls through to the
+/// assign branch); anything else is not the button. The pin has no sub-hit,
+/// so the whole-block click with the personal item in hand stands in for
+/// the button (recorded deviation, as with the dye pads).
+#[must_use]
+pub fn personal_action(
+    frequency: Frequency,
+    held_personal: bool,
+    sneaking: bool,
+    owner: u128,
+) -> Option<Frequency> {
+    if sneaking && held_personal && frequency.has_owner() {
+        Some(frequency.without_owner())
+    } else if held_personal && !frequency.has_owner() {
+        Some(frequency.with_owner(owner))
+    } else {
+        None
     }
 }
 
@@ -1249,11 +1335,13 @@ mod tests {
         left: Colour::Red,
         middle: Colour::White,
         right: Colour::White,
+        owner: None,
     };
     const BLUE: Frequency = Frequency {
         left: Colour::Blue,
         middle: Colour::Blue,
         right: Colour::Blue,
+        owner: None,
     };
 
     #[test]
@@ -1486,6 +1574,108 @@ f blue,blue,blue
         let synced = sync(&long, Some(&empty()), &mut store, RED);
         assert_eq!(synced.items.len(), SLOTS);
     }
+
+    #[test]
+    fn owned_frequency_text_round_trip() {
+        // Upstream's Frequency record carries (colours, owner, ownerName); the
+        // port's text form keeps the public "l,m,r" unchanged and appends the
+        // owner uuid as 32 hex digits after '@'.
+        let owned = RED.with_owner(42);
+        assert!(owned.has_owner());
+        assert_eq!(owned.owner, Some(42));
+        assert_eq!(
+            owned.text(),
+            "red,white,white@0000000000000000000000000000002a"
+        );
+        assert_eq!(
+            Frequency::parse("red,white,white@0000000000000000000000000000002a"),
+            Some(owned)
+        );
+        assert_eq!(
+            Frequency::parse("red,white,white"),
+            Some(RED),
+            "the public text form is unchanged"
+        );
+        assert_eq!(RED.owner, None);
+        assert!(!RED.has_owner());
+        assert_eq!(RED.without_owner(), RED);
+        assert_eq!(owned.without_owner(), RED);
+        assert_eq!(
+            owned.label(),
+            "red / white / white (owner 0000000000000000000000000000002a)"
+        );
+        assert_eq!(Frequency::parse("red,white,white@xyz"), None);
+        assert_eq!(Frequency::parse("red,white,white@2a"), None);
+        assert_eq!(
+            Frequency::parse("red,white,white@0000000000000000000000000000002a,extra"),
+            None
+        );
+        // A recolour keeps the owner (upstream withColours preserves it).
+        assert_eq!(owned.with(Band::Middle, Colour::Blue).owner, Some(42));
+        assert_eq!(
+            owned.with_colours(Colour::Blue, Colour::Blue, Colour::Blue),
+            Frequency::new(Colour::Blue, Colour::Blue, Colour::Blue).with_owner(42)
+        );
+    }
+
+    #[test]
+    fn personal_action_matrix() {
+        // Upstream BlockEnderStorage.useItemOn selection button: a personal
+        // item on an unowned frequency assigns (sneak or not); sneak+personal
+        // on an owned frequency detaches; anything else is not the button.
+        let owned = RED.with_owner(7);
+        assert_eq!(personal_action(RED, true, false, 7), Some(owned));
+        assert_eq!(personal_action(RED, true, true, 7), Some(owned));
+        assert_eq!(personal_action(owned, true, true, 7), Some(RED));
+        assert_eq!(
+            personal_action(owned, true, true, 99),
+            Some(RED),
+            "anyone sneaking detaches, upstream checks no identity"
+        );
+        assert_eq!(
+            personal_action(owned, true, false, 7),
+            None,
+            "not sneaking on an owned frequency opens it"
+        );
+        assert_eq!(personal_action(RED, false, false, 7), None);
+        assert_eq!(personal_action(owned, false, true, 7), None);
+        assert_eq!(personal_action(RED, false, true, 7), None);
+    }
+
+    #[test]
+    fn owned_and_public_same_colours_are_distinct_stores() {
+        // The record equality upstream keys its manager on includes the owner,
+        // so the owned store and the public store of the same colours diverge.
+        let owned = RED.with_owner(42);
+        let mut store = Store::new();
+        store.set(RED, with(&[(0, "minecraft:diamond")]));
+        store.set(owned, with(&[(0, "minecraft:gold_ingot")]));
+        assert_eq!(store.slots(RED), with(&[(0, "minecraft:diamond")]));
+        assert_eq!(store.slots(owned), with(&[(0, "minecraft:gold_ingot")]));
+        let text = store.encode();
+        assert!(text.contains("f red,white,white\n"), "{text}");
+        assert!(
+            text.contains("f red,white,white@0000000000000000000000000000002a\n"),
+            "{text}"
+        );
+        let (decoded, warnings) = Store::<It>::decode(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(decoded, store);
+    }
+
+    #[test]
+    fn owned_and_public_tanks_are_distinct() {
+        let owned = RED.with_owner(42);
+        let mut tanks = TankStore::new();
+        tanks.set(RED, Tank::new("minecraft:water", 3_000));
+        tanks.set(owned, Tank::new("minecraft:water", 4_000));
+        assert_eq!(tanks.tank(RED).amount, 3_000);
+        assert_eq!(tanks.tank(owned).amount, 4_000);
+        let text = tanks.encode();
+        let (decoded, warnings) = TankStore::decode(&text);
+        assert!(warnings.is_empty(), "{warnings:?}: {text}");
+        assert_eq!(decoded, tanks);
+    }
 }
 
 #[cfg(test)]
@@ -1496,11 +1686,13 @@ mod tank_tests {
         left: Colour::Red,
         middle: Colour::White,
         right: Colour::White,
+        owner: None,
     };
     const BLUE: Frequency = Frequency {
         left: Colour::Blue,
         middle: Colour::Blue,
         right: Colour::Blue,
+        owner: None,
     };
 
     fn water(amount: i32) -> Tank {

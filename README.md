@@ -19,7 +19,10 @@ the content in `assets/` + `data/`. See
 for the file map, the helper→hook table and the traps.
 
 The pouch is ported (use it in hand to open its frequency's store;
-sneak-use it on a chest to bind it). Personal (owned) frequencies, the three
+sneak-use it on a chest to bind it). Personal (owned) frequencies are ported:
+a diamond clicked on a chest or tank makes its frequency personal to that
+player (consuming the diamond) with a store separate from the public one on
+the same colours, and a sneaking diamond click detaches it again. The three
 dye pads, grid crafting that carries colours, the lid animation and the
 custom renderers are deferred; see
 [notes.md](notes.md) for the upstream analysis, the hook table, the deviations

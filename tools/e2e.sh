@@ -28,6 +28,12 @@
 #    shared 4,000 mB, and both tanks read it;
 #  - 0.2.4 bug 1: a stack of eight empty buckets drains one bucket, keeps seven
 #    and gains one full bucket (the vanilla cauldron does the same);
+#  - owned (personal) frequencies: a diamond click makes a chest personal to
+#    the clicking player (one diamond consumed), its store diverges from the
+#    public store on the same colours, a pouch sneak-bound to it lists the
+#    owned store while a public pouch on the same colours does not, two owned
+#    tanks share the owned fluid store, and a sneaking diamond click detaches
+#    back to colours-only (diamond returned);
 #  - both store files survive `save` + relaunch.
 #
 # SELFTEST=1 flips the sharing assertion (it must FAIL), proving the scenario
@@ -511,6 +517,190 @@ state=$(ctl block 20 64 6 | jq -r '.name // .block // empty')
 echo "  cauldron state: $state"
 expect_info 18 64 0 "minecraft:water 4000 mB"
 
+echo "== owned: a diamond makes a chest personal; its store diverges from the public one =="
+ctl command "execute in minecraft:the_end run setblock 24 64 0 enderstorage:ender_chest"
+ctl wait 10
+ctl command "gamemode survival" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl give minecraft:diamond 4
+ctl wait 4
+ctl select minecraft:diamond
+ctl wait 4
+diamonds=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "minecraft:diamond") | .count ] | add // 0')
+ctl command "execute in minecraft:the_end run tp @s 23.5 64 2.5"
+ctl wait 6
+ctl interact 24 64 0
+ctl wait 8
+after=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "minecraft:diamond") | .count ] | add // 0')
+echo "  diamonds around the assign click: $diamonds -> $after"
+[ "$after" = $((diamonds - 1)) ] || fail "assigning ownership did not consume one diamond ($diamonds -> $after)"
+line=$(info 24 64 0)
+echo "  info(24,64,0) after assign: $line"
+owner=$(sed -n 's/.*(owner \([0-9a-f]*\)).*/\1/p' <<<"$line")
+[ "${#owner}" = 32 ] || fail "the owned chest's info carries no 32-hex owner: $line"
+case "$line" in
+    *"white / white / white (owner $owner)"*) ;;
+    *) fail "the owned chest's info does not name its owner: $line" ;;
+esac
+ctl command "gamemode creative" >/dev/null
+# The owned store starts empty even though the public white store (chest A)
+# holds 5 diamonds: same colours, different key.
+has 24 64 0 minecraft:diamond 0
+ctl container 24 64 0 minecraft:iron_ingot 7
+ctl wait 8
+has 24 64 0 minecraft:iron_ingot 7
+has 24 64 0 minecraft:diamond 0
+has 0 64 0 minecraft:iron_ingot 0
+has 0 64 0 minecraft:diamond 5
+
+echo "== owned: a pouch bound to the owned chest lists the owned store; a public pouch does not =="
+ctl command "clear @s" >/dev/null
+ctl wait 4
+ctl give enderstorage:ender_pouch 1
+ctl wait 4
+ctl select enderstorage:ender_pouch
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 23.5 64 2.5"
+ctl wait 6
+ctl key shift down
+ctl wait 10
+ctl interact 24 64 0
+ctl wait 8
+ctl key shift up
+ctl wait 4
+pouch_comp=$(ctl inventory | jq -r '[.hotbar[] | select(.item == "enderstorage:ender_pouch")] | first | .components // ""')
+echo "  bound pouch components: $pouch_comp"
+case "$pouch_comp" in *"@$owner"*) ;; *) fail "the pouch bound to the owned chest does not carry its owner: $pouch_comp" ;; esac
+ctl screen | jq -e '.screen != "container"' >/dev/null || { ctl close; fail "sneak-binding the pouch opened a container instead of binding"; }
+ctl wait 4
+# The bind must not have detached the chest (the pouch is not a diamond).
+line=$(info 24 64 0)
+case "$line" in *"(owner $owner)"*) ;; *) fail "binding the pouch disturbed the chest's owner: $line" ;; esac
+ctl command "execute in minecraft:the_end run tp @s 1.5 64 5.5 0 -90" >/dev/null
+ctl wait 4
+ctl use-item
+ctl wait 8
+state=$(ctl screen)
+echo "  owned pouch screen: $(jq -c '[.slots[] | select(.slot >= 300 and .item != null)]' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:iron_ingot" and .count == 7)] | length == 1' <<<"$state" >/dev/null \
+    || fail "the owned pouch does not list the owned store's 7 iron ingots"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:diamond")] | length == 0' <<<"$state" >/dev/null \
+    || fail "the owned pouch shows the public store's diamonds"
+ctl close
+ctl wait 4
+# A fresh public pouch on the same (white) colours lists the public store.
+ctl command "clear @s enderstorage:ender_pouch" >/dev/null
+ctl wait 4
+ctl give enderstorage:ender_pouch 1
+ctl wait 4
+ctl select enderstorage:ender_pouch
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 1.5 64 5.5 0 -90" >/dev/null
+ctl wait 4
+ctl use-item
+ctl wait 8
+state=$(ctl screen)
+echo "  public pouch screen: $(jq -c '[.slots[] | select(.slot >= 300 and .item != null)]' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:diamond" and .count == 5)] | length == 1' <<<"$state" >/dev/null \
+    || fail "the public pouch does not list the public white store's 5 diamonds"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:iron_ingot")] | length == 0' <<<"$state" >/dev/null \
+    || fail "the public pouch shows the owned store's iron (owned/public keys are not distinct)"
+ctl close
+ctl wait 4
+
+echo "== owned: two owned tanks share the owned fluid store; the public white tank does not =="
+ctl command "gamemode survival" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl give minecraft:diamond 2
+ctl wait 4
+ctl select minecraft:diamond
+ctl wait 4
+ctl command "execute in minecraft:the_end run setblock 24 64 4 enderstorage:ender_tank"
+ctl wait 10
+ctl command "execute in minecraft:the_end run tp @s 23.5 64 2.5"
+ctl wait 6
+ctl interact 24 64 4
+ctl wait 8
+line=$(info 24 64 4)
+echo "  info(24,64,4) after tank assign: $line"
+case "$line" in *"(owner $owner)"*) ;; *) fail "the owned tank's info does not name the chest's owner: $line" ;; esac
+ctl command 'execute in minecraft:the_end run data merge block 24 64 4 {fluids:[{Fluid:"minecraft:water",Amount:4000}]}'
+ctl wait 10
+expect_info 24 64 4 "minecraft:water 4000 mB, 4000 mB in the store"
+ctl command "execute in minecraft:the_end run setblock 22 64 6 enderstorage:ender_tank"
+ctl wait 10
+ctl command "execute in minecraft:the_end run tp @s 21.5 64 4.5"
+ctl wait 6
+ctl interact 22 64 6
+ctl wait 8
+line=$(info 22 64 6)
+echo "  info(22,64,6) second owned tank: $line"
+case "$line" in *"(owner $owner)"*"minecraft:water 4000 mB, 4000 mB in the store"*) ;; *) fail "the second owned tank does not share the owned store: $line" ;; esac
+line=$(info 20 64 0)
+echo "  info(20,64,0) public white tank: $line"
+case "$line" in *"(owner"*) fail "the public tank's info names an owner: $line" ;; *) ;; esac
+case "$line" in *"3000 mB in the store"*) ;; *) fail "the public white tank lost its own store reading: $line" ;; esac
+ctl command "gamemode creative" >/dev/null
+
+echo "== owned: a sneaking diamond click detaches back to colours-only and returns the diamond =="
+ctl command "gamemode survival" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl give minecraft:diamond 1
+ctl wait 4
+ctl select minecraft:diamond
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 23.5 64 2.5"
+ctl wait 6
+ctl key shift down
+ctl wait 10
+ctl interact 24 64 0
+ctl wait 8
+ctl key shift up
+ctl wait 4
+diamonds=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "minecraft:diamond") | .count ] | add // 0')
+echo "  diamonds after the detach click: $diamonds"
+[ "$diamonds" = 2 ] || fail "detaching did not return the diamond: $diamonds in inventory"
+line=$(info 24 64 0)
+echo "  info(24,64,0) after detach: $line"
+case "$line" in *"(owner"*) fail "the detached chest still names an owner: $line" ;; *) ;; esac
+case "$line" in *"white / white / white"*) ;; *) fail "the detached chest is not colours-only: $line" ;; esac
+# Colours-only means the public store again: diamonds back, iron left behind.
+has 24 64 0 minecraft:diamond 5
+has 24 64 0 minecraft:iron_ingot 0
+# A pouch sneak-bound now carries colours only (no '@owner').
+ctl command "gamemode creative" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 4
+ctl give enderstorage:ender_pouch 1
+ctl wait 4
+ctl select enderstorage:ender_pouch
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 23.5 64 2.5"
+ctl wait 6
+ctl key shift down
+ctl wait 10
+ctl interact 24 64 0
+ctl wait 8
+ctl key shift up
+ctl wait 4
+pouch_comp=$(ctl inventory | jq -r '[.hotbar[] | select(.item == "enderstorage:ender_pouch")] | first | .components // ""')
+echo "  pouch components after the detach bind: $pouch_comp"
+case "$pouch_comp" in *"white,white,white"*) ;; *) fail "the pouch bound after detach is not colours-only: $pouch_comp" ;; esac
+case "$pouch_comp" in *"@"*) fail "the pouch bound after detach still carries an owner: $pouch_comp" ;; *) ;; esac
+ctl command "execute in minecraft:the_end run tp @s 1.5 64 5.5 0 -90" >/dev/null
+ctl wait 4
+ctl use-item
+ctl wait 8
+state=$(ctl screen)
+echo "  detached pouch screen: $(jq -c '[.slots[] | select(.slot >= 300 and .item != null)]' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:diamond" and .count == 5)] | length == 1' <<<"$state" >/dev/null \
+    || fail "the detached pouch does not list the public store's 5 diamonds"
+jq -e '[.slots[] | select(.slot >= 300 and .item == "minecraft:iron_ingot")] | length == 0' <<<"$state" >/dev/null \
+    || fail "the detached pouch still shows the owned store's iron"
+ctl close
+ctl wait 4
+ctl command "clear @s" >/dev/null
+
 echo "== the store file exists and survives a relaunch =="
 STORE="$SCRATCH/saves/$WORLD/enderstorage/frequencies.dat"
 [ -s "$STORE" ] || fail "missing store file $STORE"
@@ -527,5 +717,5 @@ has 0 64 0 minecraft:diamond 5
 expect_info 18 64 0 "minecraft:water 4000 mB"
 expect_info 20 64 0 "minecraft:water 3000 mB"
 
-echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), and both store files survived a relaunch"
+echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), a diamond made a chest personal (one diamond consumed, owner in its info) with its own store on the same colours, an owned-bound pouch listed the owned store's iron while a public pouch on the same colours did not, two owned tanks shared the owned 4,000 mB while the public white tank kept its own, a sneaking diamond click detached to colours-only and returned the diamond, and both store files survived a relaunch"
 exit 0
