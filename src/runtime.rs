@@ -19,8 +19,13 @@
 
 use std::collections::BTreeMap;
 
-/// The chest's slots: 3x9, upstream's default `item_storage_size = 1`.
+/// The chest's slots at upstream's default `item_storage_size = 1`: 3x9.
 pub const SLOTS: usize = 27;
+
+/// The largest chest: upstream's `item_storage_size = 2` (6x9). A store file
+/// written at this size keeps every index until the load-time align compacts
+/// it to the size this launch declared.
+pub const MAX_SLOTS: usize = 54;
 
 /// Upstream's 16 wool colours, in vanilla's dye order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -331,6 +336,44 @@ pub fn personal_item(text: &str) -> String {
     value
 }
 
+/// The configured chest size in slots (upstream `EnderStorageConfig`:
+/// `item_storage_size`, "0 = 3x3, 1 = 3x9, 2 = 6x9, default = 1"). The port's
+/// file is `key=value` text and also accepts the CCL-ish `I:` spelling; a
+/// repeated key keeps its last value. Anything else — a missing key, an
+/// unparseable value, or a mode outside 0..=2 (upstream indexes its sizes
+/// array with the raw value and throws) — resets to the default 27: the
+/// port clamps instead of crashing (recorded deviation).
+#[must_use]
+pub fn storage_size(text: &str) -> usize {
+    let mut value = SLOTS;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let key = key.strip_prefix("I:").unwrap_or(key).trim();
+        if key == "item_storage_size" {
+            value = match raw.trim().parse::<i64>() {
+                Ok(0) => 9,
+                Ok(2) => MAX_SLOTS,
+                _ => SLOTS,
+            };
+        }
+    }
+    value
+}
+
+/// The chest-menu rows for a slot count (9 slots per row, upstream's modes:
+/// 9 -> 1, 27 -> 3, 54 -> 6).
+#[must_use]
+pub fn menu_rows(slots: usize) -> usize {
+    (slots / 9).max(1)
+}
+
 /// Whether `raw` is a well-formed `<namespace>:<path>` item id other than
 /// air; the resolved id when it is.
 fn valid_item_id(raw: &str) -> Option<String> {
@@ -442,15 +485,34 @@ pub trait Slot: Clone + PartialEq {
 /// the store; what does not fit stays in the chest that inserted it.
 pub const MAX_PER_SLOT: u32 = 64;
 
-/// Every frequency's inventory, the world's truth.
-#[derive(Clone, Debug, PartialEq)]
+/// Every frequency's inventory, the world's truth. `slots` is the size this
+/// launch declared for its chests (`item_storage_size` read at registration;
+/// the default 27 until then): every entry is aligned to it by
+/// [`Store::set_slots`] when a store written at another size loads.
+#[derive(Clone, Debug)]
 pub struct Store<T> {
+    slots: usize,
     frequencies: BTreeMap<Frequency, Vec<Option<T>>>,
+}
+
+impl<T: Slot> PartialEq for Store<T> {
+    /// Two stores are equal when they declare the same size and show the same
+    /// slots per frequency (a decoded entry may physically hold indices past
+    /// the declared size until the load-time align runs).
+    fn eq(&self, other: &Self) -> bool {
+        self.slots == other.slots
+            && self.frequencies.len() == other.frequencies.len()
+            && self
+                .frequencies
+                .keys()
+                .all(|frequency| self.slots(*frequency) == other.slots(*frequency))
+    }
 }
 
 impl<T: Slot> Default for Store<T> {
     fn default() -> Self {
         Store {
+            slots: SLOTS,
             frequencies: BTreeMap::new(),
         }
     }
@@ -461,21 +523,50 @@ impl<T: Slot> Store<T> {
         Store::default()
     }
 
+    /// A store whose frequencies each hold `slots` slots (clamped to the
+    /// largest upstream chest).
+    pub fn with_slots(slots: usize) -> Self {
+        Store {
+            slots: slots.clamp(1, MAX_SLOTS),
+            frequencies: BTreeMap::new(),
+        }
+    }
+
+    /// The slot count every frequency shows in this store.
+    pub fn slot_count(&self) -> usize {
+        self.slots
+    }
+
+    /// Align every entry to `slots`, as upstream's `alignSize` does on load:
+    /// growing pads with empties; shrinking compacts the non-empty stacks
+    /// forward in order (dropping what no longer fits).
+    pub fn set_slots(&mut self, slots: usize) {
+        let slots = slots.clamp(1, MAX_SLOTS);
+        for entry in self.frequencies.values_mut() {
+            align_to(entry, slots);
+        }
+        self.slots = slots;
+    }
+
     /// Whether this frequency has an entry (an empty entry still counts).
     pub fn contains(&self, frequency: Frequency) -> bool {
         self.frequencies.contains_key(&frequency)
     }
 
-    /// The frequency's slots, `SLOTS` long; empty when it has no entry.
+    /// The frequency's slots, `slot_count` long; empty when it has no entry.
     pub fn slots(&self, frequency: Frequency) -> Vec<Option<T>> {
-        self.frequencies
+        let mut out = self
+            .frequencies
             .get(&frequency)
             .cloned()
-            .unwrap_or_else(|| vec![None; SLOTS])
+            .unwrap_or_else(|| vec![None; self.slots]);
+        out.resize(self.slots, None);
+        out
     }
 
     pub fn set(&mut self, frequency: Frequency, slots: Vec<Option<T>>) {
-        self.frequencies.insert(frequency, pad(&slots));
+        self.frequencies
+            .insert(frequency, pad_to(&slots, self.slots));
     }
 
     /// The non-empty slots of a frequency.
@@ -518,7 +609,7 @@ impl<T: Slot> Store<T> {
                         store
                             .frequencies
                             .entry(frequency)
-                            .or_insert_with(|| vec![None; SLOTS]);
+                            .or_insert_with(|| vec![None; MAX_SLOTS]);
                         current = Some(frequency);
                     }
                     None => {
@@ -545,8 +636,11 @@ impl<T: Slot> Store<T> {
                     warnings.push(format!("line {}: bad slot {:?}", number + 1, index_text));
                     continue;
                 };
-                if index >= SLOTS {
-                    warnings.push(format!("line {}: slot {index} is past {SLOTS}", number + 1));
+                if index >= MAX_SLOTS {
+                    warnings.push(format!(
+                        "line {}: slot {index} is past {MAX_SLOTS}",
+                        number + 1
+                    ));
                     continue;
                 }
                 match T::decode(item_text) {
@@ -593,7 +687,8 @@ pub fn sync<T: Slot>(
     store: &mut Store<T>,
     frequency: Frequency,
 ) -> Synced<T> {
-    let current = pad(items);
+    let count = store.slot_count();
+    let current = pad_to(items, count);
     let Some(snapshot) = snapshot else {
         let known = store.contains(frequency);
         if !known && current.iter().any(Option::is_some) {
@@ -615,12 +710,12 @@ pub fn sync<T: Slot>(
             how: Tick::Adopted,
         };
     };
-    let snapshot = pad(snapshot);
+    let snapshot = pad_to(snapshot, count);
     let mut stored = store.slots(frequency);
     let known = store.contains(frequency);
     let mut merged = current.clone();
     let mut changed = false;
-    for index in 0..SLOTS {
+    for index in 0..count {
         let (authoritative, shown) = merge_slot(
             snapshot[index].as_ref(),
             current[index].as_ref(),
@@ -732,11 +827,12 @@ pub fn commit<T: Slot>(
     let Some(snapshot) = snapshot else {
         return false;
     };
-    let current = pad(items);
-    let snapshot = pad(snapshot);
+    let count = store.slot_count();
+    let current = pad_to(items, count);
+    let snapshot = pad_to(snapshot, count);
     let mut stored = store.slots(frequency);
     let mut changed = false;
-    for index in 0..SLOTS {
+    for index in 0..count {
         let (authoritative, _shown) = merge_slot(
             snapshot[index].as_ref(),
             current[index].as_ref(),
@@ -767,12 +863,26 @@ pub fn switch<T: Slot>(
     (store.slots(to), changed)
 }
 
-/// `items`/`snapshot` padded or cut to `SLOTS`.
-fn pad<T: Clone>(items: &[Option<T>]) -> Vec<Option<T>> {
+/// `items`/`snapshot` padded or cut to `count`.
+fn pad_to<T: Clone>(items: &[Option<T>], count: usize) -> Vec<Option<T>> {
     let mut out = items.to_vec();
-    out.resize(SLOTS, None);
-    out.truncate(SLOTS);
+    out.resize(count, None);
+    out.truncate(count);
     out
+}
+
+/// `entry` aligned to `count` slots: padded when short, and when long the
+/// non-empty stacks compacted forward in order (upstream's `alignSize`).
+fn align_to<T: Clone>(entry: &mut Vec<Option<T>>, count: usize) {
+    if entry.len() > count {
+        let kept: Vec<Option<T>> = entry
+            .iter()
+            .filter(|slot| slot.is_some())
+            .cloned()
+            .collect();
+        *entry = kept;
+    }
+    entry.resize(count, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -1812,6 +1922,88 @@ f blue,blue,blue
                 "{invalid:?} resets to the default"
             );
         }
+    }
+
+    #[test]
+    fn storage_size_parses_modes_and_clamps_to_the_default() {
+        // Upstream EnderStorageConfig: `item_storage_size` (0 = 3x3, 1 = 3x9,
+        // 2 = 6x9, default 1). The port's file is `key=value` text and also
+        // accepts the CCL-ish `I:` spelling; anything else (including the
+        // out-of-range values upstream crashes on) leaves the default, and a
+        // repeated key keeps its last value.
+        assert_eq!(storage_size(""), 27);
+        assert_eq!(storage_size("item_storage_size=0\n"), 9);
+        assert_eq!(storage_size("item_storage_size=1\n"), 27);
+        assert_eq!(storage_size("item_storage_size=2\n"), 54);
+        assert_eq!(storage_size("item_storage_size = 2\n"), 54);
+        assert_eq!(storage_size("# comment\nI:item_storage_size=0\n"), 9);
+        assert_eq!(
+            storage_size("item_storage_size=2\nitem_storage_size=0\n"),
+            9,
+            "a repeated key keeps its last value"
+        );
+        assert_eq!(storage_size("anarchyMode=true\n"), 27, "unrelated keys");
+        for invalid in [
+            "item_storage_size=\n",
+            "item_storage_size=3\n",
+            "item_storage_size=-1\n",
+            "item_storage_size=abc\n",
+            "item_storage_size=1.0\n",
+        ] {
+            assert_eq!(
+                storage_size(invalid),
+                27,
+                "{invalid:?} resets to the default"
+            );
+        }
+        assert_eq!(menu_rows(9), 1);
+        assert_eq!(menu_rows(27), 3);
+        assert_eq!(menu_rows(54), 6);
+    }
+
+    #[test]
+    fn a_store_at_fifty_four_slots_round_trips_slot_fifty_three() {
+        // Upstream mode 2 (`item_storage_size=2`): each frequency's inventory
+        // is 6x9, so slot 53 is a real slot the merge and the store file keep.
+        let mut store = Store::with_slots(54);
+        assert_eq!(store.slot_count(), 54);
+        let mut at_fifty_three = vec![None; 54];
+        at_fifty_three[53] = slot("minecraft:diamond");
+        store.set(RED, at_fifty_three);
+        let synced = sync(&empty(), None, &mut store, RED);
+        assert_eq!(synced.items.len(), 54);
+        assert_eq!(synced.items[53], slot("minecraft:diamond"));
+        let text = store.encode();
+        let (decoded, warnings) = Store::<It>::decode(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut decoded = decoded;
+        decoded.set_slots(54);
+        assert_eq!(decoded.slot_count(), 54);
+        assert_eq!(decoded.slots(RED)[53], slot("minecraft:diamond"));
+    }
+
+    #[test]
+    fn shrinking_the_store_compacts_non_empty_slots_upstream_align_size() {
+        // Upstream alignSize on load: a smaller configured size compacts the
+        // non-empty stacks forward in order; a larger one pads with empties.
+        let mut store = Store::with_slots(54);
+        let mut wide = vec![None; 54];
+        wide[30] = slot("minecraft:stone");
+        wide[53] = slot("minecraft:diamond");
+        store.set(RED, wide);
+        store.set_slots(9);
+        assert_eq!(store.slot_count(), 9);
+        assert_eq!(store.slots(RED), {
+            let mut wanted = vec![None; 9];
+            wanted[0] = slot("minecraft:stone");
+            wanted[1] = slot("minecraft:diamond");
+            wanted
+        });
+        store.set_slots(27);
+        assert_eq!(store.slot_count(), 27);
+        assert_eq!(store.slots(RED).len(), 27);
+        assert_eq!(store.slots(RED)[0], slot("minecraft:stone"));
+        assert_eq!(store.slots(RED)[1], slot("minecraft:diamond"));
     }
 
     #[test]

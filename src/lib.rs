@@ -31,7 +31,7 @@
 //! | `server_stopping` (v1) | [`Mod::server_stopping`] |
 //! | `register_commands` (8) | [`Mod::register_commands`] |
 //! | `perform_command` (8) | [`Mod::run_mod_command`] |
-//! | config file (gap 9, anarchyMode + personalItem) | `register_configs` + `config_loading`/`config_reloading` → `support::register_config` / `support::config_loaded` |
+//! | config file (gap 9, anarchyMode + personalItem + item_storage_size) | `register_configs` + `config_loading`/`config_reloading` → `support::register_config` / `support::config_loaded`; the size is read from disk at `register` (the container declaration cannot wait for `config_loading`) |
 pub mod runtime;
 pub mod support;
 
@@ -49,10 +49,11 @@ struct Mod;
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
     /// Declare what the game answers for the two blocks (`EntityBlock` plus NeoForge's
-    /// `RegisterCapabilitiesEvent`): a block entity type each, the chest's 27-slot container and
-    /// menu, the tank's 16-bucket tank, and the item Parts that carry a frequency to a placed block.
-    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-        support::declare(r);
+    /// `RegisterCapabilitiesEvent`): a block entity type each, the chest's container at the
+    /// size `item_storage_size` in the config file declares for this launch, the tank's
+    /// 16-bucket tank, and the item Parts that carry a frequency to a placed block.
+    fn register(&self, r: &mut dyn Registrar, cx: &RegistrationContext) {
+        support::declare(r, cx);
     }
 
     /// The item component that carries a frequency, registered before content (and so the item's
@@ -144,8 +145,9 @@ impl Hooks for Mod {
     }
 
     /// Declare `config/enderstorage.cfg` (upstream's `./config/EnderStorage.cfg`):
-    /// the game writes the defaults when the file is missing. `anarchyMode`
-    /// and `personalItem` are carried (gap 9 remainder: `item_storage_size`).
+    /// the game writes the defaults when the file is missing. `anarchyMode`,
+    /// `personalItem` and `item_storage_size` are carried; the size takes
+    /// effect at the next launch (the container is declared at `register`).
     fn register_configs(&self, _host: mod_api::HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
         support::register_config(event);
     }

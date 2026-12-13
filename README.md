@@ -5,7 +5,9 @@ MIT) for Minecraft 26.3: ender chests and ender tanks linked by a three-colour
 frequency.
 
 Every chest with the same frequency (`left / middle / right` wool colours, 4096
-combinations) shows the same 27 slots in any dimension, and every tank with the
+combinations) shows the same slots (27 by default; `item_storage_size` in
+`config/enderstorage.cfg` selects 9, 27 or 54 at startup) in any dimension, and
+every tank with the
 same frequency shares one 16-bucket tank. Dye sets the colours, a bucket fills or
 drains the tank, the item carries the frequency when broken and placed, and the
 stores persist in `<world>/enderstorage/frequencies.dat` and `tanks.dat`.

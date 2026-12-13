@@ -1,13 +1,14 @@
 id = "enderstorage"
 name = "EnderStorage"
-version = "0.2.9"
+version = "0.2.10"
 description = """A port of EnderStorage for Horizon: ender chests and ender tanks linked by a three-colour
 frequency (left / middle / right wool colours, 4096 combinations). Every chest with the same frequency
-shows the same 27 slots in any dimension, and every tank with the same frequency shares one 16-bucket
+shows the same slots (27 by default; `item_storage_size` in `config/enderstorage.cfg` selects 9, 27 or
+54 at startup) in any dimension, and every tank with the same frequency shares one 16-bucket
 tank; a dye on a chest or /enderstorage freq re-colours it, a bucket fills or drains the tank, and the
 chest or tank item carries its frequency when it is broken or placed. One world-global store per
 frequency is persisted in <world>/enderstorage/frequencies.dat and tanks.dat. Using a pouch in hand
-opens the same 27 slots for its frequency, clicks in that menu deposit and withdraw from the shared
+opens the same slots for its frequency, clicks in that menu deposit and withdraw from the shared
 store, and sneak-using a pouch on a chest binds the pouch to that chest's frequency. The configured personal item (`personalItem` in
 `config/enderstorage.cfg`, a diamond by default) clicked on a
 chest or tank makes its frequency personal to that player (one item is consumed), separating its

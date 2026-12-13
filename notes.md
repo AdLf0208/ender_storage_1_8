@@ -1630,3 +1630,150 @@ slots (`ctl container` slot count parsed) with the store round-tripping
 an item in slot 53, while `item_storage_size=0` reads a 9-slot chest —
 and the dye pads are re-gated at the next pin before other work, as a
 `blocked(...)` slice is re-checked at every pin.
+
+## item_storage_size (0.2.10, 2026-12-13, pin `11cd443`)
+
+**Gate first (logged before any edit):**
+`ports/_shared/evidence/enderstorage/itemstoragesize/gate.log`.
+
+- **Upstream semantics (jar javap):** `EnderStorageConfig.load()` reads
+  `item_storage_size` (int, comment "0 = 3x3, 1 = 3x9, 2 = 6x9, default = 1",
+  `setDefaultInt(1)`) once at load into the static `storageSize`;
+  `EnderItemStorage.sizes = {9, 27, 54}` sizes every frequency inventory and
+  the chest/pouch container switches on the same mode. The persisted size
+  byte aligns on load/save (`alignSize`: grow pads, shrink compacts the
+  non-empty stacks forward). Out-of-range values index the sizes array
+  directly upstream (a crash); the port clamps them to the default 27
+  instead (recorded deviation).
+- **Pin surfaces:** `ModContainer { slots, faces, inputs, outputs, menu }`
+  declared once at `register`, vanilla menus `generic_9x1/9x3/9x6`, and the
+  server `open_menu(rows)` for the pouch — all present. The declaration is
+  the one place the size must be known, and `config_loading` runs after
+  `register`, so `declare` reads this mod's own config file from disk at
+  registration (`<instance>/config/enderstorage.cfg` via the captured
+  instance directory, falling back to the working directory and then the
+  default). **Live part: `blocked(no-container-redeclaration-surface)`** —
+  no pin surface redeclares a container mid-process, matching upstream's
+  read-once; a mid-run edit applies at the next launch, which is how the
+  in-game proof runs. Gap 9 is now closed for all three carried keys.
+
+**TDD red first:** `itemstoragesize/red-unit.log` — 16 missing-symbol errors
+for `storage_size`/`menu_rows`/`Store::with_slots`/`set_slots`/`slot_count`,
+EXIT:101, forwarded with `BUILD_LOCAL` unset. Green:
+`itemstoragesize/unit2.log`, **67 passed** (63 before + 4: the size parse
+and clamp matrix with menu rows, a 54-slot store round-tripping slot 53
+through sync and the file codec, shrink-compacts/grow-pads alignment, and
+the per-size container declaration).
+
+**Implementation:**
+
+- `runtime.rs`: `storage_size(text)` (0/1/2 -> 9/27/54, `I:` spelling and
+  last-wins like the other keys, anything else -> 27), `menu_rows`,
+  `MAX_SLOTS`; `Store` carries its declared `slots` (`with_slots`,
+  `slot_count`, `set_slots` align-to-size), `sync`/`commit` merge over the
+  store's count, and decode keeps indices up to 54 so the load-time align
+  (not the decoder) decides what a smaller declared size keeps.
+- `support.rs`: `declare(r, context)` reads the config file at registration
+  and keeps the declared size in `DECLARED_SLOTS`; the container declaration
+  and every fixed-27 site (mirrors, break-emptying, pouch menu rows and
+  click bounds, quick-move ranges) follow it; `ensure_world` aligns the
+  loaded store to it. `config_loaded` deliberately does not apply the size
+  key — the declaration is fixed for the process; `anarchyMode` and
+  `personalItem` still reload live. `DEFAULT_CONFIG` gains
+  `item_storage_size=1`.
+- Manifest/Cargo version 0.2.10; description and README now say the declared
+  size instead of a fixed 27. No publishing in this slice.
+
+**In-game proof (launcher-built game `native-11cd443-ceb89f97be02`,
+`itemstoragesize/e2e-default.log`, PASS + EXIT:0):**
+
+- Default control: the registered config defaults `item_storage_size=1`
+  (parsed grep in the leg) and the long-lived chest A parses exactly 27
+  container slots (`container(0,64,0) slots: 27`).
+- Flipped to `item_storage_size=2` on disk and relaunched: a fresh lime
+  chest parses exactly 54 slots before and after a deposit
+  (`container(34,64,0) slots: 54`; `has(34,64,0) minecraft:copper_ingot x4:
+  ok`), and its menu shows 54 container slots with the copper at slot 300.
+- Flipped to `item_storage_size=0` and relaunched: a fresh black chest
+  parses exactly 9 slots (`container(33,64,0) slots: 9`; `has(33,64,0)
+  minecraft:lapis_lazuli x2: ok`) with a 9-slot menu.
+- Same run: every chest, tank, pouch, owned-frequency, anarchyMode and
+  personalItem leg stays green (diamonds `4 -> 3` on assign, `4 -> 4` on the
+  non-personal click, emeralds `3 -> 2`), the tank-fill pin gap still
+  asserts verbatim, and the x=34 floor harness is preserved (the 54 chest
+  stands on the last floor column).
+- SELFTEST (`itemstoragesize/e2e-selftest.log`, FAIL + EXIT:1):
+  `FAIL: expected an empty container at 4,64,0; got [{"count":5,"item":"minecraft:diamond"}]`
+  (the size legs carry their own exact parsed counts above).
+- Unmodded control (`itemstoragesize/e2e-control.log`, PASS + EXIT:0;
+  SELFTEST FAIL + EXIT:1): the unmodded game refuses the chest, tank and
+  pouch ids. Dialect (`itemstoragesize/e2e-dialect.log`, PASS + EXIT:0;
+  SELFTEST FAIL + EXIT:1): static 26.3 ok including the pouch recipe, and
+  the ender_chest recipe crafts in game.
+- Vision: none — headless/offscreen runs, no screenshot taken, no visual
+  claim. Assertions are parsed `ctl container`/`screen` replies and the
+  on-disk config text.
+
+| item_storage_size family | result |
+|---|---|
+| game writes `item_storage_size=1` by default; chest A parses 27 | tested (`container(0,64,0) slots: 27`) |
+| flip =2 on disk + relaunch; fresh chest parses 54, deposit/read exact, 54-slot menu | tested (`slots: 54`, copper x4, menu slot 300) |
+| flip =0 on disk + relaunch; fresh chest parses 9, deposit/read exact, 9-slot menu | tested (`slots: 9`, lapis x2, menu slot 300) |
+| flip with no relaunch resizes a chest live | `blocked(no-container-redeclaration-surface)` — declaration fixed at register; upstream also reads once |
+| pouch menu rows follow the declared size | rows from `menu_rows(declared)` on the tested pouch path; at-size pouch screen not asserted this slice |
+| shrink/grow alignment of a stored frequency across launches | unit-tested (`set_slots` compact/pad); in game the default relaunch leg keeps the white/blue stores |
+| invalid size values (3, -1, text) | unit-tested clamp to 27 (upstream crashes; deviation recorded) |
+
+**Ladder** (evidence in `ports/_shared/evidence/enderstorage/itemstoragesize/`;
+compile steps forwarded with `BUILD_LOCAL` unset first per step (2026-12-13
+tightening), scoped-local only after the logged forwarded failure of that
+exact step: fmt EXIT:1 on style (`fmt.log`, fixed by scoped-local
+`cargo fmt` — remote pull excludes `*.rs`, 0.2.8–0.2.9 precedent — then
+forwarded check EXIT:0 in `fmt2.log`); launcher build EXIT:127
+(`launcher-forwarded.log`, script absent on the far box, local game
+`native-11cd443-ceb89f97be02`); e2e legs EXIT:127 (`e2e-forwarded.log`, far
+box has no such script — the local launcher export ran them)):
+
+| Step | Result |
+|---|---|
+| unit | `cargo test --offline`: **67 passed**, EXIT:0 (`unit2.log`) |
+| format | `cargo fmt --check`: EXIT:0 forwarded (`fmt2.log`) |
+| clippy | `cargo clippy --all-targets --offline -- -D warnings`: EXIT:0 (`clippy.log`) |
+| package | `rm -f Cargo.lock && cargo horizon-mod build` twice: byte-identical (`build.log`, sha256 `57e9c3ad…`) |
+| registry check | `cargo horizon-mod check enderstorage.hmod`: 0.2.10 native-1/11cd443…/e59da909…, EXIT:0 (`check.log`) |
+| fits | `… fits … --build 11cd443…`: `11cd443 made for`, EXIT:0 (`check.log`) |
+| verify | `verify-sdk-package.py enderstorage`: **1/1**, 67 tests (`verify.log`) |
+| dialect (static) | `check_261_dialect.py enderstorage.hmod`: EXIT:0 (`dialect-static.log`) |
+| in game | default PASS + EXIT:0 (`e2e-default.log`); SELFTEST FAIL + EXIT:1 (`e2e-selftest.log`); unmodded control PASS + EXIT:0 and SELFTEST FAIL + EXIT:1 (`e2e-control.log`, `e2e-control-selftest.log` — the control waited ~30 min for a slot); dialect PASS + EXIT:0 and SELFTEST FAIL + EXIT:1 (`e2e-dialect.log`, `e2e-dialect-selftest.log`) |
+
+Package 0.2.10: **74,865 B**, SHA-256
+`57e9c3adcdf1c96ab0f1676e20e832db68b93b3cd8afd98ebe5cbd249466ccf5`, 25
+entries, no packed `Cargo.lock`.
+
+Gap 9 is closed for `anarchyMode`, `personalItem` and `item_storage_size`
+(the size applies at launch, as upstream). Gap 4 stays
+`blocked(dye-pad-subhit-region)` at this pin (re-gated at the next pin
+before other work). All other gaps stay open verbatim (faithful grid
+crafting, tank fill by a full bucket pin gap, custom renderer/lid, pouch
+quick-craft drag).
+
+Changelog (0.2.10): The chest size is configurable. `item_storage_size` in
+`config/enderstorage.cfg` selects 9 (0), 27 (1, the default) or 54 (2)
+slots, read at startup like upstream: the container declaration, menu,
+store and pouch rows all follow it, and a store written at another size
+aligns on load (growing pads, shrinking compacts). An out-of-range value
+resets to 27 instead of crashing. Built against SDK `11cd443` / mixins
+`e59da909` for 26.3.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+## Next slice
+
+The dye pads (gap 4) are re-gated at the next pin before other work, as a
+`blocked(...)` slice is re-checked at every pin: gate first on whether the
+new pin offers a sub-hit/retrace surface that can address upstream's three
+wool-pad sub-hits (CodeChickenLib's indexed first-hit, absent at 11cd443).
+Proof assertion if green: aim at one pad of a chest, click a dye, assert
+only that band changed (parsed info) and exactly one dye was consumed,
+next-band cycle as the counterfactual. If still blocked, the next gateable
+family is faithful grid crafting carrying the colours (gap 6).

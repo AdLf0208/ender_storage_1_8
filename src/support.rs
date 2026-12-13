@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
@@ -26,18 +26,19 @@ use mod_api::{
     BlockState, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component,
     Compound, Config as ModConfig, ConfigFile, ConfigKind, FLUIDS, Flow, FluidIdentity,
     FluidResource, FluidStack, GameMode, Hand, Host, HostSide, HostTransaction, Identifier,
-    InteractionResult, ItemKey, ItemPlace, ItemResource, ItemStack, LevelRef, MenuClickedEvent,
-    MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking, ModContainer, ModFluidTanks, PlayerRef,
-    RegisterConfigsEvent, Registrar, RunModCommandEvent, ServerHost, ServerTickEvent,
-    ServerTickPhase, Tag, Text, Transaction, WorldLifecycleEvent, WorldPhase,
+    InstanceDirectory, InteractionResult, ItemKey, ItemPlace, ItemResource, ItemStack, LevelRef,
+    MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking, ModContainer,
+    ModFluidTanks, PlayerRef, RegisterConfigsEvent, Registrar, RegistrationContext,
+    RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text, Transaction,
+    WorldLifecycleEvent, WorldPhase,
 };
 
 use crate::runtime::{
     BUCKET, Band, Colour, DEFAULT_PERSONAL_ITEM, Frequency, PouchMove, SLOTS, Slot, StackShape,
     Store, TANK_CAPACITY, Tank, TankStore, anarchy_mode, broken_drop_frequency, bucket_swap,
-    commit, commit_tank, gather_amounts, may_read, outside_throw_amount, personal_action,
-    personal_item, pouch_bind_frequency, pouch_click, switch, switch_tank, sync, sync_tank,
-    tank_write,
+    commit, commit_tank, gather_amounts, may_read, menu_rows, outside_throw_amount,
+    personal_action, personal_item, pouch_bind_frequency, pouch_click, storage_size, switch,
+    switch_tank, sync, sync_tank, tank_write,
 };
 
 /// The chest block and its item; the tank block and its item (each pair shares one id).
@@ -61,18 +62,22 @@ const POUCH: &str = "enderstorage:ender_pouch";
 pub const CONFIG_FILE: &str = "enderstorage.cfg";
 /// The config text written when the file is missing: upstream's defaults
 /// for the keys this port carries (`anarchyMode=false`,
-/// `personalItem=minecraft:diamond`). The file syntax is the port's
-/// `key=value` text, not upstream's CCL category format (the parsers also
-/// accept the `B:`/`S:` spellings); the other upstream keys
-/// (`item_storage_size`, ...) are not carried (gap 9 remainder).
+/// `personalItem=minecraft:diamond`, `item_storage_size=1`). The file syntax
+/// is the port's `key=value` text, not upstream's CCL category format (the
+/// parsers also accept the `B:`/`S:`/`I:` spellings); the remaining upstream
+/// keys (`disableCreatorVisuals`, `useVanillaEnderChestsSounds`) have no
+/// port features to switch.
 const DEFAULT_CONFIG: &str = "\
 # EnderStorage settings. anarchyMode: when true, chests and tanks lose
 # their personal owner when broken (an extra personal item drops) and a
 # pouch bound to another player's chest takes the public frequency.
 # personalItem: the item that makes a frequency personal when clicked on
 # a chest or tank (sneaking with it detaches again).
+# item_storage_size: 0 = 3x3 (9 slots), 1 = 3x9 (27), 2 = 6x9 (54). Read at
+# startup like upstream: changing it takes effect at the next launch.
 anarchyMode=false
 personalItem=minecraft:diamond
+item_storage_size=1
 ";
 /// `Inventory`'s off-hand slot (`player_inventory_slots`' numbers).
 const OFF_HAND: u32 = 40;
@@ -85,9 +90,72 @@ const STORE_FILE: &str = "frequencies.dat";
 const TANK_FILE: &str = "tanks.dat";
 /// Write at most once a second; a crash loses at most that much.
 const SAVE_INTERVAL_TICKS: u64 = 20;
-/// The vanilla 9x3 menu the chest's 27 slots open (`generic_9x3`), so hoppers, comparators and
-/// shift-clicks work through the vanilla paths.
-const MENU: &str = "minecraft:generic_9x3";
+/// The vanilla chest menu for a declared slot count (`generic_9x1`/`9x3`/`9x6`
+/// for 9/27/54), so hoppers, comparators and shift-clicks work through the
+/// vanilla paths at every size.
+fn menu_for(slots: usize) -> String {
+    match slots {
+        9 => "minecraft:generic_9x1",
+        54 => "minecraft:generic_9x6",
+        _ => "minecraft:generic_9x3",
+    }
+    .to_owned()
+}
+
+/// The chest size this launch declared at registration (upstream reads
+/// `item_storage_size` once at load; the pin declares a container once, so a
+/// mid-run file edit applies at the next launch). The default until
+/// `declare` reads the config file from disk.
+static DECLARED_SLOTS: AtomicUsize = AtomicUsize::new(SLOTS);
+
+/// The declared chest size for this launch.
+fn declared_slots() -> usize {
+    DECLARED_SLOTS.load(Ordering::Relaxed)
+}
+
+/// The instance directory captured before registration, as a path (the game
+/// folder the config lives under); none on a path this build cannot carry.
+fn instance_path(context: &RegistrationContext) -> Option<PathBuf> {
+    match context.instance_dir().ok()? {
+        InstanceDirectory::Unix(bytes) => unix_path(bytes),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn unix_path(bytes: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
+}
+
+#[cfg(not(unix))]
+fn unix_path(_bytes: &[u8]) -> Option<PathBuf> {
+    None
+}
+
+/// The `item_storage_size` the config file on disk declares, read at
+/// registration from `<instance>/config/enderstorage.cfg` (the same file the
+/// registered config loads after registration; a missing file falls back to
+/// the default, which the game then writes). Registration is the only place
+/// the container declaration can learn the size: `config_loading` runs after
+/// it, and a container cannot be redeclared mid-process.
+fn declared_slots_from_disk(context: &RegistrationContext) -> usize {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = instance_path(context) {
+        candidates.push(path);
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && !candidates.contains(&cwd)
+    {
+        candidates.push(cwd);
+    }
+    for dir in candidates {
+        if let Ok(text) = fs::read_to_string(dir.join("config").join(CONFIG_FILE)) {
+            return storage_size(&text);
+        }
+    }
+    SLOTS
+}
 /// The water and lava buckets the tank swaps with.
 const BUCKET_ITEM: &str = "minecraft:bucket";
 
@@ -222,14 +290,14 @@ fn stored_slots(host: &dyn Host, items: &[Option<ItemStack>]) -> Vec<Option<Stor
         .collect()
 }
 
-/// The store's slots as a chest's item slots, `SLOTS` long.
+/// The store's slots as a chest's item slots, the declared size long.
 fn stacks(host: &dyn Host, items: &[Option<StoredItem>]) -> Vec<Option<ItemStack>> {
     let mut out: Vec<Option<ItemStack>> = items
         .iter()
         .map(|slot| slot.as_ref().and_then(|item| item.to_stack(host)))
         .collect();
-    out.resize(SLOTS, None);
-    out.truncate(SLOTS);
+    out.resize(declared_slots(), None);
+    out.truncate(declared_slots());
     out
 }
 
@@ -474,7 +542,7 @@ impl Default for Core {
     fn default() -> Self {
         Core {
             world: None,
-            store: Store::new(),
+            store: Store::with_slots(declared_slots()),
             tanks: TankStore::new(),
             tank_snapshots: HashMap::new(),
             snapshots: HashMap::new(),
@@ -512,6 +580,10 @@ pub fn register_config(event: &mut RegisterConfigsEvent<'_>) {
 
 /// A registered config was read or re-read: keep this mod's file switches.
 /// Every mod hears every config, so check both the mod id and the file.
+/// `item_storage_size` is deliberately not applied here: the container was
+/// declared at registration (see `declared_slots_from_disk`), and upstream
+/// reads the key once at load too, so a mid-run edit applies at the next
+/// launch with the new declaration.
 pub fn config_loaded(file: &ConfigFile) {
     if file.mod_id != "enderstorage" || file.file != CONFIG_FILE {
         return;
@@ -750,7 +822,11 @@ fn ensure_world(host: &mut dyn ServerHost) {
     if state.world.as_deref() == Some(dir.as_path()) {
         return;
     }
-    state.store = load_store(&dir);
+    let mut store = load_store(&dir);
+    // Align a store written at another size to this launch's declaration
+    // (upstream `alignSize` on load: grow pads, shrink compacts).
+    store.set_slots(declared_slots());
+    state.store = store;
     state.tanks = load_tanks(&dir);
     state.snapshots.clear();
     state.tank_snapshots.clear();
@@ -777,7 +853,7 @@ fn close_world(save: bool) {
     let mut guard = core();
     if let Some(state) = guard.as_mut() {
         state.world = None;
-        state.store = Store::new();
+        state.store = Store::with_slots(declared_slots());
         state.tanks = TankStore::new();
         state.snapshots.clear();
         state.tank_snapshots.clear();
@@ -793,9 +869,13 @@ fn close_world(save: bool) {
 // Declarations
 // ---------------------------------------------------------------------------
 
-/// Declare the chest and the tank: one block entity type each, the chest's 27-slot container and
-/// menu, the tank's 16-bucket tank, and the two item Parts that carry a frequency to a placed block.
-pub fn declare(r: &mut dyn Registrar) {
+/// Declare the chest and the tank: one block entity type each, the chest's
+/// container at the size the config file on disk declares for this launch
+/// (see `declared_slots_from_disk`), the tank's 16-bucket tank, and the item
+/// Parts that carry a frequency to a placed block.
+pub fn declare(r: &mut dyn Registrar, context: &RegistrationContext) {
+    let declared = declared_slots_from_disk(context);
+    DECLARED_SLOTS.store(declared, Ordering::Relaxed);
     let chest = r.block_key(BLOCK);
     let tank = r.block_key(TANK);
     let chest_kind = r
@@ -824,11 +904,16 @@ pub fn declare(r: &mut dyn Registrar) {
     r.item_part(pouch_item, Pouch);
 }
 
-/// 27 slots reachable from every side, shown as the vanilla 9x3 menu.
+/// The declared size's slots reachable from every side, shown as the vanilla
+/// chest menu for that size.
 fn container() -> ModContainer {
-    let all: Vec<usize> = (0..SLOTS).collect();
+    container_for(declared_slots())
+}
+
+fn container_for(slots: usize) -> ModContainer {
+    let all: Vec<usize> = (0..slots).collect();
     ModContainer {
-        slots: SLOTS,
+        slots,
         faces: [
             all.clone(),
             all.clone(),
@@ -837,9 +922,9 @@ fn container() -> ModContainer {
             all.clone(),
             all,
         ],
-        inputs: (0..SLOTS).collect(),
-        outputs: (0..SLOTS).collect(),
-        menu: Some(MENU.to_owned()),
+        inputs: (0..slots).collect(),
+        outputs: (0..slots).collect(),
+        menu: Some(menu_for(slots)),
     }
 }
 
@@ -964,7 +1049,7 @@ impl mod_api::ItemPart for Pouch {
         let window = server
             .open_menu(
                 event.player,
-                3,
+                u8::try_from(menu_rows(declared_slots())).unwrap_or(3),
                 Text::literal("Ender Pouch"),
                 items,
                 MenuReplace::CloseFirst,
@@ -1125,7 +1210,7 @@ fn commit_pouch_menu(host: &mut dyn ServerHost, uuid: u128, window: i32) {
     let Some(menu) = host.menu(uuid, window) else {
         return;
     };
-    let items: Vec<Option<ItemStack>> = (0..SLOTS)
+    let items: Vec<Option<ItemStack>> = (0..declared_slots())
         .map(|slot| menu.slot(&*host, slot).flatten())
         .collect();
     let current = stored_slots(&*host, &items);
@@ -1187,7 +1272,7 @@ pub fn on_menu_clicked(host: &mut dyn ServerHost, event: &mut MenuClickedEvent) 
     };
     let in_menu = matches!(
         menu.slot_backing(&*host, slot_idx),
-        Some(MenuSlotBacking::Native(index)) if index < SLOTS
+        Some(MenuSlotBacking::Native(index)) if index < declared_slots()
     );
     let in_player = matches!(
         menu.slot_backing(&*host, slot_idx),
@@ -1290,7 +1375,7 @@ pub fn on_menu_clicked(host: &mut dyn ServerHost, event: &mut MenuClickedEvent) 
 
 /// The menu-slot index whose backing is the player's inventory slot `wanted`.
 fn player_slot_place(host: &dyn Host, menu: MenuRef, wanted: usize) -> Option<ItemPlace> {
-    for slot in 0..SLOTS + 36 {
+    for slot in 0..declared_slots() + 36 {
         if matches!(
             menu.slot_backing(host, slot),
             Some(MenuSlotBacking::Player(index)) if index == wanted
@@ -1311,7 +1396,7 @@ fn slot_is_menu_place(host: &dyn Host, menu: MenuRef, place: &ItemPlace) -> bool
         return *placed_menu == menu
             && matches!(
                 menu.slot_backing(host, *slot),
-                Some(MenuSlotBacking::Native(index)) if index < SLOTS
+                Some(MenuSlotBacking::Native(index)) if index < declared_slots()
             );
     }
     false
@@ -1366,10 +1451,16 @@ fn quick_move_to_player(
         return;
     };
     let item = stack.item().id(&*host);
-    let shapes: Vec<Option<StackShape>> = (0..SLOTS + 36)
+    let shapes: Vec<Option<StackShape>> = (0..declared_slots() + 36)
         .map(|slot| shape_of(&*host, &menu.slot(&*host, slot).flatten()))
         .collect();
-    let targets = quick_targets(&item, stack.count(), max_stack, SLOTS..SLOTS + 36, &shapes);
+    let targets = quick_targets(
+        &item,
+        stack.count(),
+        max_stack,
+        declared_slots()..declared_slots() + 36,
+        &shapes,
+    );
     for (index, amount) in targets {
         let target = ItemPlace::MenuSlot { menu, slot: index };
         let _ = run_move(host, |host, tx| {
@@ -1395,10 +1486,16 @@ fn quick_move_to_menu(
         return;
     };
     let item = stack.item().id(&*host);
-    let shapes: Vec<Option<StackShape>> = (0..SLOTS + 36)
+    let shapes: Vec<Option<StackShape>> = (0..declared_slots() + 36)
         .map(|slot| shape_of(&*host, &menu.slot(&*host, slot).flatten()))
         .collect();
-    let targets = quick_targets(&item, stack.count(), max_stack, 0..SLOTS, &shapes);
+    let targets = quick_targets(
+        &item,
+        stack.count(),
+        max_stack,
+        0..declared_slots(),
+        &shapes,
+    );
     for (index, amount) in targets {
         let target = ItemPlace::MenuSlot { menu, slot: index };
         let _ = run_move(host, |host, tx| {
@@ -1424,7 +1521,7 @@ fn gather_to_cursor(
     };
     let item = reference.item().id(&*host);
     let room = max_stack.saturating_sub(carried.as_ref().map_or(0, ItemStack::count));
-    let shapes: Vec<Option<StackShape>> = (0..SLOTS + 36)
+    let shapes: Vec<Option<StackShape>> = (0..declared_slots() + 36)
         .map(|slot| shape_of(&*host, &menu.slot(&*host, slot).flatten()))
         .collect();
     let cursor_place = menu.cursor();
@@ -1739,7 +1836,7 @@ fn commit_and_empty(host: &mut dyn ServerHost, dimension: &str, pos: [i32; 3], k
         }
         Kind::Chest => {
             let _ = host.transaction(|host, tx| {
-                for slot in 0..SLOTS {
+                for slot in 0..declared_slots() {
                     let _ = entity.set_item_slot(host, tx, slot as u32, None);
                 }
                 Ok::<(), ()>(())
@@ -1750,7 +1847,7 @@ fn commit_and_empty(host: &mut dyn ServerHost, dimension: &str, pos: [i32; 3], k
 
 /// A chest's slots as the game holds them.
 fn read_slots(host: &dyn Host, entity: BlockEntityRef) -> Vec<Option<ItemStack>> {
-    (0..SLOTS)
+    (0..declared_slots())
         .map(|slot| entity.item_slot(host, slot as u32).unwrap_or_default())
         .collect()
 }
@@ -2682,6 +2779,26 @@ mod tests {
         assert_eq!(container.inputs.len(), SLOTS);
         assert_eq!(container.outputs.len(), SLOTS);
         assert_eq!(container.menu.as_deref(), Some("minecraft:generic_9x3"));
+    }
+
+    #[test]
+    fn a_declared_size_changes_the_container_and_its_menu() {
+        // Upstream modes: 0 = 3x3 (9, generic_9x1), 1 = 3x9 (27, generic_9x3),
+        // 2 = 6x9 (54, generic_9x6); every face reaches every slot.
+        for (slots, menu) in [
+            (9, "minecraft:generic_9x1"),
+            (27, "minecraft:generic_9x3"),
+            (54, "minecraft:generic_9x6"),
+        ] {
+            let container = container_for(slots);
+            assert_eq!(container.slots, slots);
+            assert_eq!(container.menu.as_deref(), Some(menu));
+            assert_eq!(container.inputs.len(), slots);
+            assert_eq!(container.outputs.len(), slots);
+            for face in &container.faces {
+                assert_eq!(face.len(), slots, "every side reaches every slot");
+            }
+        }
     }
 
     #[test]

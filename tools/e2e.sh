@@ -44,6 +44,11 @@
 #    fresh chest assigns nothing and consumes nothing (info colours-only,
 #    diamond count unchanged), and an emerald click assigns (owner in info,
 #    exactly one emerald consumed);
+#  - item_storage_size (same file, default 1 = 27, the parsed control): read
+#    at startup like upstream, so the legs flip it on disk and relaunch --
+#    at =2 a fresh chest parses 54 container slots with a deposit/read
+#    round-trip and a 54-slot menu, at =0 a fresh chest parses 9 with the
+#    same round-trip; the file is then restored to =1 for the relaunch leg;
 #  - both store files survive `save` + relaunch.
 #
 # SELFTEST=1 flips the sharing assertion (it must FAIL), proving the scenario
@@ -105,6 +110,13 @@ empty() { # empty X Y Z
     jq -e 'length == 0' <<<"$got" >/dev/null \
         || fail "expected an empty container at $1,$2,$3; got $got"
     echo "  empty($1,$2,$3): ok"
+}
+# expect_slots X Y Z N: the container at the position parses exactly N slots.
+expect_slots() {
+    local got
+    got=$(ctl container "$1" "$2" "$3" | jq '.slots | length')
+    echo "  container($1,$2,$3) slots: $got"
+    [ "$got" = "$4" ] || fail "expected $4 slots at $1,$2,$3; got $got"
 }
 info() { # info X Y Z: the /enderstorage info line
     # Since 0.2.1 the readout requires physical access: the frequency it prints is the key to a
@@ -866,6 +878,71 @@ ctl command "gamemode creative" >/dev/null
 ctl command "clear @s" >/dev/null
 ctl wait 4
 
+echo "== item_storage_size: the registered default parses a 27-slot control =="
+grep -q '^item_storage_size=1' "$CFG" || fail "the registered config does not default to item_storage_size=1: $(cat "$CFG")"
+expect_slots 0 64 0 27
+
+echo "== item_storage_size=2 on disk + relaunch: a fresh chest parses 54 slots and round-trips =="
+# Upstream reads the key once at load and the pin declares the container at
+# registration, so the flip applies at the next launch (the blocked live
+# part is recorded in notes.md gap 9); the game re-reads the file at startup.
+sed -i 's/^item_storage_size=1/item_storage_size=2/' "$CFG"
+grep -q '^item_storage_size=2' "$CFG" || fail "could not flip item_storage_size to 2 in $CFG: $(cat "$CFG")"
+ctl quit >/dev/null 2>&1 || true
+sleep 3
+launch
+ctl command "execute in minecraft:the_end run setblock 34 64 0 enderstorage:ender_chest"
+ctl wait 10
+say "enderstorage freq 34 64 0 lime lime lime"
+ctl wait 10
+expect_slots 34 64 0 54
+ctl container 34 64 0 minecraft:copper_ingot 4
+ctl wait 8
+has 34 64 0 minecraft:copper_ingot 4
+expect_slots 34 64 0 54
+ctl command "execute in minecraft:the_end run tp @s 33.5 64 2.5"
+ctl wait 6
+ctl interact 34 64 0
+ctl wait 6
+state=$(ctl screen)
+jq -e '.screen == "container"' <<<"$state" >/dev/null || fail "the 54-slot chest did not open a container: $(jq -c '{screen,container}' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300)] | length == 54' <<<"$state" >/dev/null \
+    || fail "the menu does not have 54 container slots: $(jq -c '[.slots[] | select(.slot >= 300)] | length' <<<"$state")"
+echo "  54-slot menu: $(jq -c '[.slots[] | select(.slot >= 300 and .item != null)]' <<<"$state")"
+ctl close
+ctl wait 4
+
+echo "== item_storage_size=0 on disk + relaunch: a fresh chest parses 9 slots and round-trips =="
+sed -i 's/^item_storage_size=2/item_storage_size=0/' "$CFG"
+grep -q '^item_storage_size=0' "$CFG" || fail "could not flip item_storage_size to 0 in $CFG: $(cat "$CFG")"
+ctl quit >/dev/null 2>&1 || true
+sleep 3
+launch
+ctl command "execute in minecraft:the_end run setblock 33 64 0 enderstorage:ender_chest"
+ctl wait 10
+say "enderstorage freq 33 64 0 black black black"
+ctl wait 10
+expect_slots 33 64 0 9
+ctl container 33 64 0 minecraft:lapis_lazuli 2
+ctl wait 8
+has 33 64 0 minecraft:lapis_lazuli 2
+expect_slots 33 64 0 9
+ctl command "execute in minecraft:the_end run tp @s 33.5 64 2.5"
+ctl wait 6
+ctl interact 33 64 0
+ctl wait 6
+state=$(ctl screen)
+jq -e '.screen == "container"' <<<"$state" >/dev/null || fail "the 9-slot chest did not open a container: $(jq -c '{screen,container}' <<<"$state")"
+jq -e '[.slots[] | select(.slot >= 300)] | length == 9' <<<"$state" >/dev/null \
+    || fail "the menu does not have 9 container slots: $(jq -c '[.slots[] | select(.slot >= 300)] | length' <<<"$state")"
+echo "  9-slot menu: $(jq -c '[.slots[] | select(.slot >= 300 and .item != null)]' <<<"$state")"
+ctl close
+ctl wait 4
+# Restore the default for the relaunch leg below (it relaunches by itself).
+sed -i 's/^item_storage_size=0/item_storage_size=1/' "$CFG"
+grep -q '^item_storage_size=1' "$CFG" || fail "could not restore item_storage_size=1 in $CFG: $(cat "$CFG")"
+ctl command "gamemode creative" >/dev/null
+
 echo "== the store file exists and survives a relaunch =="
 STORE="$SCRATCH/saves/$WORLD/enderstorage/frequencies.dat"
 [ -s "$STORE" ] || fail "missing store file $STORE"
@@ -882,5 +959,5 @@ has 0 64 0 minecraft:diamond 5
 expect_info 18 64 0 "minecraft:water 4000 mB"
 expect_info 20 64 0 "minecraft:water 3000 mB"
 
-echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), a diamond made a chest personal (one diamond consumed, owner in its info) with its own store on the same colours, an owned-bound pouch listed the owned store's iron while a public pouch on the same colours did not, two owned tanks shared the owned 4,000 mB while the public white tank kept its own, a sneaking diamond click detached to colours-only and returned the diamond, the registered config defaulted anarchyMode=false and a pouch bind kept another player's owner until the file was flipped to true on disk, after which the bind was colours-only (the chest keeping its owner) and breaking that owned chest dropped it colours-only plus one diamond, after personalItem was flipped to minecraft:emerald on disk a diamond click assigned and consumed nothing while an emerald click assigned (owner in info, exactly one emerald consumed), and both store files survived a relaunch"
+echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), a diamond made a chest personal (one diamond consumed, owner in its info) with its own store on the same colours, an owned-bound pouch listed the owned store's iron while a public pouch on the same colours did not, two owned tanks shared the owned 4,000 mB while the public white tank kept its own, a sneaking diamond click detached to colours-only and returned the diamond, the registered config defaulted anarchyMode=false and a pouch bind kept another player's owner until the file was flipped to true on disk, after which the bind was colours-only (the chest keeping its owner) and breaking that owned chest dropped it colours-only plus one diamond, after personalItem was flipped to minecraft:emerald on disk a diamond click assigned and consumed nothing while an emerald click assigned (owner in info, exactly one emerald consumed), the default item_storage_size control parsed 27 slots, flipping the file to item_storage_size=2 and relaunching gave a fresh chest parsing exactly 54 slots with a 4-copper round-trip and a 54-slot menu, flipping it to 0 and relaunching gave a fresh chest parsing exactly 9 slots with a 2-lapis round-trip and a 9-slot menu, and both store files survived a relaunch"
 exit 0
