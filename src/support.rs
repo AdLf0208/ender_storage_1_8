@@ -33,10 +33,11 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    BUCKET, Band, Colour, Frequency, PouchMove, SLOTS, Slot, StackShape, Store, TANK_CAPACITY,
-    Tank, TankStore, anarchy_mode, broken_drop_frequency, bucket_swap, commit, commit_tank,
-    gather_amounts, may_read, outside_throw_amount, personal_action, pouch_bind_frequency,
-    pouch_click, switch, switch_tank, sync, sync_tank, tank_write,
+    BUCKET, Band, Colour, DEFAULT_PERSONAL_ITEM, Frequency, PouchMove, SLOTS, Slot, StackShape,
+    Store, TANK_CAPACITY, Tank, TankStore, anarchy_mode, broken_drop_frequency, bucket_swap,
+    commit, commit_tank, gather_amounts, may_read, outside_throw_amount, personal_action,
+    personal_item, pouch_bind_frequency, pouch_click, switch, switch_tank, sync, sync_tank,
+    tank_write,
 };
 
 /// The chest block and its item; the tank block and its item (each pair shares one id).
@@ -47,25 +48,31 @@ const TANK_ITEM: &str = "enderstorage:ender_tank";
 /// The pouch item: one per player (`stacksTo(1)` upstream), carrying the same
 /// frequency component as the chest and tank items.
 const POUCH: &str = "enderstorage:ender_pouch";
-/// Upstream's configured personal item (default `minecraft:diamond`): a click
-/// with one on a chest or tank makes its frequency personal, and sneaking
-/// with one detaches it again. The `personalItem` config key itself is not
-/// carried (gap 9 remainder), so the default is baked.
-const PERSONAL_ITEM: &str = "minecraft:diamond";
+/// Upstream's configured personal item (default `minecraft:diamond`): a
+/// click with the item named by `personalItem` in
+/// `config/enderstorage.cfg` on a chest or tank makes its frequency
+/// personal, and sneaking with it detaches it again (and an anarchy break
+/// drops one). The configured id is kept in `Core.personal` by
+/// `config_loaded`; an id this game cannot resolve falls back to the
+/// diamond (upstream's reset in `getPersonalItem`).
 /// The registered config file (`config/enderstorage.cfg`, upstream's
 /// `./config/EnderStorage.cfg` path): the game writes `DEFAULT_CONFIG`
 /// there when it is missing and hands the text back at `config_loading`.
 pub const CONFIG_FILE: &str = "enderstorage.cfg";
 /// The config text written when the file is missing: upstream's defaults
-/// for the one key this port carries (`anarchyMode=false`). The file syntax
-/// is the port's `key=value` text, not upstream's CCL category format (the
-/// parser also accepts the `B:` spelling); the other upstream keys
-/// (`personalItem`, `item_storage_size`, ...) are not carried (gap 9).
+/// for the keys this port carries (`anarchyMode=false`,
+/// `personalItem=minecraft:diamond`). The file syntax is the port's
+/// `key=value` text, not upstream's CCL category format (the parsers also
+/// accept the `B:`/`S:` spellings); the other upstream keys
+/// (`item_storage_size`, ...) are not carried (gap 9 remainder).
 const DEFAULT_CONFIG: &str = "\
 # EnderStorage settings. anarchyMode: when true, chests and tanks lose
-# their personal owner when broken (an extra diamond drops) and a pouch
-# bound to another player's chest takes the public frequency.
+# their personal owner when broken (an extra personal item drops) and a
+# pouch bound to another player's chest takes the public frequency.
+# personalItem: the item that makes a frequency personal when clicked on
+# a chest or tank (sneaking with it detaches again).
 anarchyMode=false
+personalItem=minecraft:diamond
 ";
 /// `Inventory`'s off-hand slot (`player_inventory_slots`' numbers).
 const OFF_HAND: u32 = 40;
@@ -454,6 +461,9 @@ struct Core {
     /// Anarchy mode from `config/enderstorage.cfg` (upstream default false,
     /// until `config_loading` hands the file back).
     anarchy: bool,
+    /// The configured personal item id from the same file (upstream default
+    /// `minecraft:diamond`, until `config_loading` hands the file back).
+    personal: String,
     dirty: bool,
     tanks_dirty: bool,
     ticks: u64,
@@ -473,6 +483,7 @@ impl Default for Core {
             broken: HashMap::new(),
             pouches: HashMap::new(),
             anarchy: false,
+            personal: DEFAULT_PERSONAL_ITEM.to_owned(),
             dirty: false,
             tanks_dirty: false,
             ticks: 0,
@@ -505,15 +516,38 @@ pub fn config_loaded(file: &ConfigFile) {
     if file.mod_id != "enderstorage" || file.file != CONFIG_FILE {
         return;
     }
-    let parsed = anarchy_mode(&file.text);
+    let parsed_anarchy = anarchy_mode(&file.text);
+    let parsed_personal = personal_item(&file.text);
     let mut guard = core();
-    guard.get_or_insert_with(Core::default).anarchy = parsed;
+    let state = guard.get_or_insert_with(Core::default);
+    state.anarchy = parsed_anarchy;
+    state.personal = parsed_personal;
 }
 
 /// Whether anarchy mode is currently in force (the upstream default, false,
 /// until the game hands the config file back).
 fn anarchy() -> bool {
     core().as_ref().is_some_and(|state| state.anarchy)
+}
+
+/// The personal item in force: the configured `personalItem` id when this
+/// game can resolve it, else the diamond (upstream's reset of an
+/// unresolvable id in `getPersonalItem`). The shape check lives in
+/// `runtime::personal_item`; the registry check lives here, at the host.
+fn personal_item_id(host: &mut dyn ServerHost) -> String {
+    let configured = core().as_ref().map_or_else(
+        || DEFAULT_PERSONAL_ITEM.to_owned(),
+        |state| state.personal.clone(),
+    );
+    let resolved = Identifier::parse(&configured)
+        .ok()
+        .and_then(|id| host.item_key(&id))
+        .is_some();
+    if resolved {
+        configured
+    } else {
+        DEFAULT_PERSONAL_ITEM.to_owned()
+    }
 }
 
 /// A uid for a block entity, unique across a save: the time and a counter.
@@ -1805,8 +1839,9 @@ pub fn loot_drops(host: &mut dyn ServerHost, event: &mut mod_api::LootDropsEvent
     let name = stack.item().id(&*host);
     event.drops.retain(|drop| drop.item().id(&*host) != name);
     event.drops.push(stack);
+    let personal_id = personal_item_id(host);
     if drop_personal
-        && let Some(key) = Identifier::parse(PERSONAL_ITEM)
+        && let Some(key) = Identifier::parse(&personal_id)
             .ok()
             .and_then(|id| host.item_key(&id))
         && let Some(personal) = ItemStack::new(key, 1)
@@ -1869,8 +1904,8 @@ pub fn right_click(host: HostSide<'_>, event: &mut mod_api::RightClickBlockEvent
         .and_then(|state| block_kind(&*server, state));
     let claimed = match here {
         // The bucket's own use (`fill_bucket`) swaps it; this click only claims the tank so no
-        // menu opens and nothing is poured. A diamond is the tank's personal
-        // click instead (assign/detach), never a bucket claim.
+        // menu opens and nothing is poured. The personal item is the tank's
+        // personal click instead (assign/detach), never a bucket claim.
         Some(Kind::Tank) => {
             bucket_click(&*server, &held)
                 || personal_click(server, player, level, pos, &held, click.player, TANK)
@@ -2130,14 +2165,15 @@ fn held(host: &dyn ServerHost, player: PlayerRef) -> Option<(u32, ItemStack)> {
         .map(|(_, stack)| (slot, stack))
 }
 
-/// A click with the personal item (a diamond) on a chest or tank: assign the
+/// A click with the configured personal item on a chest or tank: assign the
 /// frequency to the clicking player, or — sneaking — detach it back to the
-/// public frequency, returning the diamond. The change is queued for the
-/// block entity's next tick, which commits the old frequency and adopts the
-/// new one's store (the placement path). Whether the click is the button's.
-/// Upstream this is the selection-button sub-hit; the pin has no sub-hit, so
-/// the whole-block diamond click stands in (and the diamond is required for
-/// detach too, so a sneaking pouch bind can never detach by accident).
+/// public frequency, returning one personal item. The change is queued for
+/// the block entity's next tick, which commits the old frequency and adopts
+/// the new one's store (the placement path). Whether the click is the
+/// button's. Upstream this is the selection-button sub-hit; the pin has no
+/// sub-hit, so the whole-block personal-item click stands in (and the
+/// personal item is required for detach too, so a sneaking pouch bind can
+/// never detach by accident).
 fn personal_click(
     host: &mut dyn ServerHost,
     player: PlayerRef,
@@ -2147,7 +2183,7 @@ fn personal_click(
     owner: u128,
     block_id: &str,
 ) -> bool {
-    if held_stack.item().id(&*host) != PERSONAL_ITEM {
+    if held_stack.item().id(&*host) != personal_item_id(host) {
         return false;
     }
     let Some(entity) = our_entity(&*host, level, pos, block_id) else {
@@ -2181,11 +2217,12 @@ fn personal_click(
     true
 }
 
-/// Give the player one personal item back (a detach returns the diamond).
+/// Give the player one personal item back (a detach returns it).
 /// `give_stack` is vanilla's add (a matching stack, an empty slot, then the
-/// player's feet), so the diamond is never lost even with a full inventory.
+/// player's feet), so the item is never lost even with a full inventory.
 fn give_personal_item(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
-    let Some(key) = Identifier::parse(PERSONAL_ITEM)
+    let personal_id = personal_item_id(host);
+    let Some(key) = Identifier::parse(&personal_id)
         .ok()
         .and_then(|id| host.item_key(&id))
     else {
@@ -2407,7 +2444,7 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                 return Flow::Cancel;
             }
             // A recolour keeps the block's owner (upstream withColours, as
-            // the dye pads do); detach is the sneaking diamond click.
+            // the dye pads do); detach is the sneaking personal-item click.
             let current = our_entity(&*host, level, pos, BLOCK)
                 .or_else(|| our_entity(&*host, level, pos, TANK))
                 .and_then(|entity| entity.data(&*host))

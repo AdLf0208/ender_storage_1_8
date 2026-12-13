@@ -1486,3 +1486,147 @@ consumes nothing (parsed info colours-only, diamond count unchanged),
 then an emerald click assigns (info names the owner, exactly one emerald
 consumed) — and the dye pads are re-gated at the next pin before other
 work, as a `blocked(...)` slice is re-checked at every pin.
+
+## Config personalItem (0.2.9, 2026-12-13, pin `11cd443`)
+
+**Gate first (GREEN, no blocked(symbol)):**
+`ports/_shared/evidence/enderstorage/personalitem/gate.log`. Jar
+semantics (javap): `EnderStorageConfig.load()` reads
+`./config/EnderStorage.cfg` key `personalItem` (default
+`minecraft:diamond`); `getPersonalItem()` resolves it against the item
+registry, caches the stack, and resets an unresolvable id (AIR) to the
+diamond. Readers: assign identity and the detach return
+(`BlockEnderStorage.useItemOn`) and the anarchy break drop
+(`getDrops`). Pin surface: the registered Common config landed in 0.2.8
+(`register_configs` / `config_loading` / `config_reloading`) already
+carries the file and re-parses it on a disk flip, so this slice extends
+that same config — no new surface. Deviations: upstream resolves once
+and caches (and rewrites the file on reset); the port re-parses on
+reload (the 0.2.8 reload shape the brief's flip-on-disk proof uses) and
+falls back to the diamond without rewriting the file or logging (the
+SDK exports no logger). `item_storage_size` stays open (gap 9
+remainder).
+
+**TDD red first:** `personalitem/red-unit.log` — 7 missing-symbol errors
+for `personal_item`, EXIT:101, forwarded with `BUILD_LOCAL` unset.
+Green: `personalitem/unit.log`, **63 passed** (62 before + 1:
+`personal_item_parses_key_and_defaults_to_the_diamond` — default,
+spaces, `S:` spelling, last-wins, and the malformed/air resets).
+
+**Implementation:**
+
+- `runtime.rs`: `DEFAULT_PERSONAL_ITEM` and `personal_item(text)`
+  (last value wins like `anarchy_mode`; a malformed id or
+  `minecraft:air` resets to the diamond, upstream's AIR reset at the
+  shape level).
+- `support.rs`: `Core.personal` kept by `config_loaded` beside
+  `anarchy`; `personal_item_id(host)` resolves it against the game
+  (unresolvable falls back to the diamond); `personal_click` compares
+  the held stack against it, `give_personal_item` returns it, and the
+  anarchy `loot_drops` push drops it. `DEFAULT_CONFIG` gains
+  `personalItem=minecraft:diamond`.
+- Manifest/Cargo version 0.2.9; description and README now say the
+  configured personal item instead of a baked diamond. No publishing
+  in this slice.
+
+**In-game proof (launcher-built game `native-11cd443-a71a53d24a09`,
+`personalitem/e2e-default.log`, PASS + EXIT:0):**
+
+- The game wrote the registered config defaulting
+  `personalItem=minecraft:diamond` (parsed grep in the leg; the owned
+  legs earlier in the same run assign/detach with diamonds on it).
+- After `sed` flipped the file to `personalItem=minecraft:emerald` on
+  disk (the game reloads it; the leg waits 100 ticks), a survival
+  diamond click on a fresh chest at 32,64,0 consumed nothing:
+  `diamonds around the non-personal click: 4 -> 4`, and its info read
+  colours-only with the public store: `Ender Chest: white / white /
+  white (2 slots used, 2 in the store)` — no owner.
+- An emerald click on the same chest consumed exactly one:
+  `emeralds around the personal click: 3 -> 2`; its info read
+  `Ender Chest: white / white / white (owner
+  bd0c967a679031449aadfcab0f758c25)` (this run's player).
+- Same run: every chest, tank, pouch, owned-frequency, anarchyMode
+  (default bind keeps another owner; flipped bind strips; break drops
+  colours-only plus one diamond at the still-diamond personal item),
+  bug-1/bug-2 and cauldron leg stays green; the tank-fill pin gap
+  still asserts verbatim; the x=34 floor harness fix is preserved.
+- SELFTEST (`personalitem/e2e-selftest.log`, FAIL + EXIT:1):
+  `FAIL: expected an empty container at 4,64,0; got [{"count":5,"item":"minecraft:diamond"}]`.
+- Unmodded control (`personalitem/e2e-control.log`, PASS + EXIT:0):
+  `Unknown block type 'enderstorage:ender_chest'` / `ender_tank`,
+  `unknown item enderstorage:ender_pouch`, 0 chests/pouches; its
+  SELFTEST ends FAIL + EXIT:1 (`e2e-control-selftest.log`).
+- Dialect (`personalitem/e2e-dialect.log`, PASS + EXIT:0; SELFTEST
+  FAIL + EXIT:1 in `e2e-dialect-selftest.log`): static 26.3 ok
+  including the pouch recipe, and the ender_chest recipe crafts in
+  game.
+- Vision: none — headless/offscreen runs, no screenshot taken, no
+  visual claim. Assertions are parsed `ctl inventory`/`info` replies
+  and the on-disk config text.
+
+| personalItem family | result |
+|---|---|
+| game writes `personalItem=minecraft:diamond` by default | tested (parsed grep; owned legs run on it) |
+| flip to emerald on disk; diamond click assigns/consumes nothing | tested (`4 -> 4`, info colours-only, no owner) |
+| emerald click assigns, exactly one emerald consumed | tested (`3 -> 2`, info `(owner <uuid>)`) |
+| detach returns the configured item | not asserted this slice — same `give_personal_item` path as the tested diamond detach legs |
+| anarchy break drop follows the configured item | not asserted this slice — same `personal_item_id` path as the tested diamond drop leg |
+| invalid/unresolvable id resets to diamond | unit-tested (shape/air); in-game unregistered-id leg not run |
+| `item_storage_size` config key | `not ported` — gap 9 remainder (fixed 27) |
+
+**Ladder** (evidence in `ports/_shared/evidence/enderstorage/personalitem/`;
+compile steps forwarded with `BUILD_LOCAL` unset, except fmt: forwarded
+`cargo fmt --check` failed EXIT:1 on style (`fmt.log`), so the fix
+landed by scoped-local `cargo fmt` under BUILD_LOCAL=1 (`fmt-local.log`
+— remote pull excludes `*.rs`, 0.2.8 precedent) and the forwarded check
+is green after (`fmt2.log`); launcher build scoped-local after the
+logged forwarded EXIT:127 of that exact step (`launcher-forwarded.log`,
+local game `native-11cd443-a71a53d24a09`); e2e legs scoped-local after
+the logged forwarded EXIT:127 of the e2e step (`e2e-forwarded.log`)):
+
+| Step | Result |
+|---|---|
+| unit | `cargo test --offline`: **63 passed**, EXIT:0 (`unit.log`) |
+| format | `cargo fmt --check`: EXIT:0 forwarded (`fmt2.log`) |
+| clippy | `cargo clippy --all-targets --offline -- -D warnings`: EXIT:0 (`clippy.log`) |
+| package | `rm -f Cargo.lock && cargo horizon-mod build` twice: byte-identical (`build1.log`, `build2.log`, `build1.sha256`/`build2.sha256`) |
+| registry check | `cargo horizon-mod check enderstorage.hmod`: 0.2.9 native-1/11cd443…/e59da909…, EXIT:0 (`check.log`) |
+| fits | `… fits … --build 11cd443…`: `11cd443 made for`, EXIT:0 (`fits.log`) |
+| verify | `verify-sdk-package.py enderstorage`: **1/1**, 63 tests (`verify.log`) |
+| dialect (static) | `check_261_dialect.py enderstorage.hmod`: EXIT:0 (`dialect-static.log`) |
+| in game | default PASS + EXIT:0 (`e2e-default.log`); SELFTEST FAIL + EXIT:1; control PASS/FAIL pair (`e2e-control.log`, `e2e-control-selftest.log`); dialect PASS/FAIL pair (`e2e-dialect.log`, `e2e-dialect-selftest.log`) |
+
+Package 0.2.9: **71,529 B**, SHA-256
+`2b9f9348e3fb173a477d3fff33f8b885d6bc281640ec63f8a11a472b9d1740dc`, 25
+entries, no packed `Cargo.lock`.
+
+Gap 9 is closed for `anarchyMode` and `personalItem`; the
+`item_storage_size` key stays open (fixed 27). Gap 4 stays
+`blocked(dye-pad-subhit-region)` at this pin (re-gated at the next
+pin). All other gaps stay open verbatim (faithful grid crafting, tank
+fill by a full bucket pin gap, custom renderer/lid, pouch quick-craft
+drag).
+
+Changelog (0.2.9): The personal item is configurable. The registered
+config now carries `personalItem=minecraft:diamond` by default; with
+`personalItem=minecraft:emerald` in `config/enderstorage.cfg`, a
+diamond click on a chest or tank no longer assigns or consumes
+anything and an emerald click makes the frequency personal instead
+(one emerald consumed, returned on a sneaking detach, and dropped by
+an anarchy break). An invalid or unresolvable id resets to the
+diamond. Built against SDK `11cd443` / mixins `e59da909` for 26.3.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+## Next slice
+
+The config remainder of gap 9: `item_storage_size`. Gate first on the
+pin's container/menu surfaces for a 9/27/54-slot chest (the store and
+`Registrar::block_container` fix 27 today, menu `minecraft:generic_9x3`)
+and the pouch menu sizing that follows the store. Proof assertion, in
+game: flip `item_storage_size=2` in `config/enderstorage.cfg` (the game
+reloads it), place a fresh chest, and assert its container reads 54
+slots (`ctl container` slot count parsed) with the store round-tripping
+an item in slot 53, while `item_storage_size=0` reads a 9-slot chest —
+and the dye pads are re-gated at the next pin before other work, as a
+`blocked(...)` slice is re-checked at every pin.

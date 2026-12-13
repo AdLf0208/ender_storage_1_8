@@ -39,6 +39,11 @@
 #    its owner; after the file is flipped to true on disk (the game reloads
 #    it), the same bind is colours-only, and breaking an owned chest drops
 #    it colours-only plus one diamond;
+#  - personalItem (the same config file, default minecraft:diamond): after
+#    the file is flipped to minecraft:emerald on disk, a diamond click on a
+#    fresh chest assigns nothing and consumes nothing (info colours-only,
+#    diamond count unchanged), and an emerald click assigns (owner in info,
+#    exactly one emerald consumed);
 #  - both store files survive `save` + relaunch.
 #
 # SELFTEST=1 flips the sharing assertion (it must FAIL), proving the scenario
@@ -803,6 +808,64 @@ ctl command "gamemode creative" >/dev/null
 ctl command "clear @s" >/dev/null
 ctl wait 4
 
+echo "== personalItem: flipped to emerald on disk, a diamond click assigns and consumes nothing =="
+# The registered config wrote upstream's default personalItem=minecraft:diamond
+# (the owned legs above ran on it); the game reloads the file on change, as
+# the anarchy flip above proved for the same file.
+grep -q '^personalItem=minecraft:diamond' "$CFG" || fail "the registered config does not default to personalItem=minecraft:diamond: $(cat "$CFG")"
+sed -i 's/^personalItem=minecraft:diamond/personalItem=minecraft:emerald/' "$CFG"
+grep -q '^personalItem=minecraft:emerald' "$CFG" || fail "could not flip personalItem in $CFG: $(cat "$CFG")"
+ctl wait 100
+ctl command "gamemode survival" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 4
+ctl give minecraft:diamond 4
+ctl wait 4
+ctl select minecraft:diamond
+ctl wait 4
+ctl command "execute in minecraft:the_end run setblock 32 64 0 enderstorage:ender_chest"
+ctl wait 10
+ctl command "execute in minecraft:the_end run tp @s 31.5 64 2.5"
+ctl wait 6
+diamonds=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "minecraft:diamond") | .count ] | add // 0')
+ctl interact 32 64 0
+ctl wait 8
+after=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "minecraft:diamond") | .count ] | add // 0')
+echo "  diamonds around the non-personal click: $diamonds -> $after"
+[ "$after" = "$diamonds" ] || fail "a diamond click consumed a diamond while personalItem=minecraft:emerald ($diamonds -> $after)"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4
+line=$(info 32 64 0)
+echo "  info(32,64,0) after the diamond click: $line"
+case "$line" in *"(owner"*) fail "a diamond click assigned an owner while personalItem=minecraft:emerald: $line" ;; *) ;; esac
+case "$line" in *"white / white / white"*) ;; *) fail "the chest after the diamond click is not colours-only: $line" ;; esac
+
+echo "== personalItem: an emerald click assigns and consumes exactly one emerald =="
+ctl command "clear @s" >/dev/null
+ctl wait 4
+ctl give minecraft:emerald 3
+ctl wait 4
+ctl select minecraft:emerald
+ctl wait 4
+ctl command "execute in minecraft:the_end run tp @s 31.5 64 2.5"
+ctl wait 6
+emeralds=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "minecraft:emerald") | .count ] | add // 0')
+ctl interact 32 64 0
+ctl wait 8
+after=$(ctl inventory | jq '[ (.hotbar // [])[], (.main // [])[] | select(. != null and .item == "minecraft:emerald") | .count ] | add // 0')
+echo "  emeralds around the personal click: $emeralds -> $after"
+[ "$after" = $((emeralds - 1)) ] || fail "the emerald click did not consume exactly one emerald ($emeralds -> $after)"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4
+line=$(info 32 64 0)
+echo "  info(32,64,0) after the emerald click: $line"
+owner2=$(sed -n 's/.*(owner \([0-9a-f]*\)).*/\1/p' <<<"$line")
+[ "${#owner2}" = 32 ] || fail "the emerald click assigned no 32-hex owner: $line"
+case "$line" in *"white / white / white (owner $owner2)"*) ;; *) fail "the emerald-assigned chest does not name its owner: $line" ;; esac
+ctl command "gamemode creative" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 4
+
 echo "== the store file exists and survives a relaunch =="
 STORE="$SCRATCH/saves/$WORLD/enderstorage/frequencies.dat"
 [ -s "$STORE" ] || fail "missing store file $STORE"
@@ -819,5 +882,5 @@ has 0 64 0 minecraft:diamond 5
 expect_info 18 64 0 "minecraft:water 4000 mB"
 expect_info 20 64 0 "minecraft:water 3000 mB"
 
-echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), a diamond made a chest personal (one diamond consumed, owner in its info) with its own store on the same colours, an owned-bound pouch listed the owned store's iron while a public pouch on the same colours did not, two owned tanks shared the owned 4,000 mB while the public white tank kept its own, a sneaking diamond click detached to colours-only and returned the diamond, the registered config defaulted anarchyMode=false and a pouch bind kept another player's owner until the file was flipped to true on disk, after which the bind was colours-only (the chest keeping its owner) and breaking that owned chest dropped it colours-only plus one diamond, and both store files survived a relaunch"
+echo "PASS: same-frequency chests shared 27 slots, a different frequency stayed isolated, the 27-slot menu opened, a dye click set a band and consumed the dye, re-colouring committed to the old frequency, a broken chest dropped its frequency without spilling, an item placed a chest on the blue store, a vanilla barrel never shared, the pouch opened the white store's 5 diamonds, a pouch deposit of 3 gold read back in the white chest, a blue pouch showed the 3 emeralds and no diamonds, sneak-use bound a pouch to the blue chest, a water bucket at a tank still hits the recorded fill gap, a tank placed from an item on a stocked frequency kept the shared 4,000 mB on both tanks, a stack of eight empty buckets drained one bucket and kept the other seven (and a vanilla cauldron did the same), a diamond made a chest personal (one diamond consumed, owner in its info) with its own store on the same colours, an owned-bound pouch listed the owned store's iron while a public pouch on the same colours did not, two owned tanks shared the owned 4,000 mB while the public white tank kept its own, a sneaking diamond click detached to colours-only and returned the diamond, the registered config defaulted anarchyMode=false and a pouch bind kept another player's owner until the file was flipped to true on disk, after which the bind was colours-only (the chest keeping its owner) and breaking that owned chest dropped it colours-only plus one diamond, after personalItem was flipped to minecraft:emerald on disk a diamond click assigned and consumed nothing while an emerald click assigned (owner in info, exactly one emerald consumed), and both store files survived a relaunch"
 exit 0

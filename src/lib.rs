@@ -31,7 +31,7 @@
 //! | `server_stopping` (v1) | [`Mod::server_stopping`] |
 //! | `register_commands` (8) | [`Mod::register_commands`] |
 //! | `perform_command` (8) | [`Mod::run_mod_command`] |
-//! | config file (gap 9, anarchyMode only) | `register_configs` + `config_loading`/`config_reloading` → `support::register_config` / `support::config_loaded` |
+//! | config file (gap 9, anarchyMode + personalItem) | `register_configs` + `config_loading`/`config_reloading` → `support::register_config` / `support::config_loaded` |
 pub mod runtime;
 pub mod support;
 
@@ -144,8 +144,8 @@ impl Hooks for Mod {
     }
 
     /// Declare `config/enderstorage.cfg` (upstream's `./config/EnderStorage.cfg`):
-    /// the game writes the defaults when the file is missing. Only
-    /// `anarchyMode` is carried (gap 9 remainder stays open).
+    /// the game writes the defaults when the file is missing. `anarchyMode`
+    /// and `personalItem` are carried (gap 9 remainder: `item_storage_size`).
     fn register_configs(&self, _host: mod_api::HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
         support::register_config(event);
     }

@@ -298,6 +298,59 @@ pub fn anarchy_mode(text: &str) -> bool {
     value
 }
 
+/// Upstream's default personal item (`EnderStorageConfig.personalItem`,
+/// "The RegistryName for the Item to lock EnderChests and Tanks").
+pub const DEFAULT_PERSONAL_ITEM: &str = "minecraft:diamond";
+
+/// The configured personal item from a config text (upstream
+/// `EnderStorageConfig.getPersonalItem`): the `personalItem` value when it
+/// is a well-formed item id, else the diamond default. Upstream resolves
+/// the id against the item registry and resets an unresolvable one (the
+/// defaulted registry yields AIR, as does `minecraft:air` itself) to the
+/// diamond; the shape check here covers the malformed half, and the glue
+/// falls back to the diamond for an id this game does not know. The port's
+/// file is `key=value` text and also accepts the CCL-ish `S:` spelling; a
+/// repeated key keeps its last value.
+#[must_use]
+pub fn personal_item(text: &str) -> String {
+    let mut value = DEFAULT_PERSONAL_ITEM.to_owned();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let key = key.strip_prefix("S:").unwrap_or(key).trim();
+        if key == "personalItem" {
+            value = valid_item_id(raw.trim()).unwrap_or_else(|| DEFAULT_PERSONAL_ITEM.to_owned());
+        }
+    }
+    value
+}
+
+/// Whether `raw` is a well-formed `<namespace>:<path>` item id other than
+/// air; the resolved id when it is.
+fn valid_item_id(raw: &str) -> Option<String> {
+    let (namespace, path) = raw.split_once(':')?;
+    let shape = |part: &str, extra: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || extra.contains(c))
+    };
+    if path.contains(':')
+        || !shape(namespace, "_.-")
+        || !shape(path, "_./-")
+        || raw == "minecraft:air"
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
 /// The frequency a pouch takes when it is sneak-bound to a chest by
 /// `player` (upstream `ItemEnderPouch.onItemUseFirst`): in anarchy mode a
 /// frequency whose owner is absent or another player loses its owner; at
@@ -1711,6 +1764,54 @@ f blue,blue,blue
             anarchy_mode("anarchyMode=false\nanarchyMode=true\n"),
             "a repeated key keeps its last value"
         );
+    }
+
+    #[test]
+    fn personal_item_parses_key_and_defaults_to_the_diamond() {
+        // Upstream EnderStorageConfig: `personalItem` defaults to
+        // "minecraft:diamond"; getPersonalItem resets an id that does not
+        // resolve (AIR from the defaulted registry) to the diamond. The
+        // port's key=value text also accepts the CCL-ish `S:` spelling;
+        // anything malformed leaves the default, last value wins.
+        assert_eq!(personal_item(""), "minecraft:diamond");
+        assert_eq!(
+            personal_item("personalItem=minecraft:emerald\n"),
+            "minecraft:emerald"
+        );
+        assert_eq!(
+            personal_item("personalItem = minecraft:emerald\n"),
+            "minecraft:emerald"
+        );
+        assert_eq!(
+            personal_item("# comment\nS:personalItem=minecraft:gold_ingot\n"),
+            "minecraft:gold_ingot"
+        );
+        assert_eq!(
+            personal_item("personalItem=minecraft:diamond\npersonalItem=minecraft:emerald\n"),
+            "minecraft:emerald",
+            "a repeated key keeps its last value"
+        );
+        assert_eq!(
+            personal_item("anarchyMode=true\n"),
+            "minecraft:diamond",
+            "unrelated keys leave the default"
+        );
+        for invalid in [
+            "personalItem=\n",
+            "personalItem=emerald\n",
+            "personalItem=minecraft:\n",
+            "personalItem=:diamond\n",
+            "personalItem=Minecraft:Diamond\n",
+            "personalItem=minecraft:di mond\n",
+            "personalItem=minecraft:diamond:extra\n",
+            "personalItem=minecraft:air\n",
+        ] {
+            assert_eq!(
+                personal_item(invalid),
+                "minecraft:diamond",
+                "{invalid:?} resets to the default"
+            );
+        }
     }
 
     #[test]
