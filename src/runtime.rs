@@ -2846,8 +2846,14 @@ mod tank_tests {
         // The cubic front-loads the turn: the half-open lid is most of the way.
         let quarter = lid_x_rot_at(0.25);
         let half = lid_x_rot_at(0.5);
-        assert!(quarter > half, "more open is further turned: {quarter} vs {half}");
-        assert!(half < -std::f32::consts::FRAC_PI_2 * 0.8, "the cubic front-loads: {half}");
+        assert!(
+            quarter > half,
+            "more open is further turned: {quarter} vs {half}"
+        );
+        assert!(
+            half < -std::f32::consts::FRAC_PI_2 * 0.8,
+            "the cubic front-loads: {half}"
+        );
     }
 
     #[test]
