@@ -215,16 +215,20 @@ impl Frequency {
     /// A player-facing label (`red / white / blue`), with the owner uuid
     /// appended for a personal frequency.
     pub fn label(self) -> String {
-        let colours = format!(
+        match self.owner {
+            Some(owner) => format!("{} (owner {owner:032x})", self.colours()),
+            None => self.colours(),
+        }
+    }
+
+    /// The three colour names, left to right (`red / white / blue`).
+    pub fn colours(self) -> String {
+        format!(
             "{} / {} / {}",
             self.left.name(),
             self.middle.name(),
             self.right.name()
-        );
-        match self.owner {
-            Some(owner) => format!("{colours} (owner {owner:032x})"),
-            None => colours,
-        }
+        )
     }
 
     pub fn band(self, band: Band) -> Colour {
@@ -251,6 +255,214 @@ impl Frequency {
             },
         }
     }
+}
+
+/// The chest menu's own name: the frequency in words - the owner uuid included
+/// for a personal frequency - unless it is the public default one, where the
+/// block's own name stays the title. The menu title is the container's custom
+/// name (`BaseContainerBlockEntity.getName`); the owner is what tells an owned
+/// chest apart from a public chest of the same colours, the same rule the pouch
+/// title uses.
+#[must_use]
+pub fn menu_name(frequency: Frequency) -> Option<String> {
+    (frequency != Frequency::DEFAULT).then(|| format!("Ender Chest: {}", frequency.label()))
+}
+
+/// The pouch menu's title (`open_menu`'s own argument, so it is always set):
+/// the item name with the frequency in words - the owner uuid included for a
+/// personal frequency - or the plain name for the public default one. The
+/// owner is what tells an owned pouch apart from a public pouch of the same
+/// colours (the chest's `menu_name` carries it the same way).
+#[must_use]
+pub fn pouch_menu_title(frequency: Frequency) -> String {
+    if frequency == Frequency::DEFAULT {
+        "Ender Pouch".to_string()
+    } else {
+        format!("Ender Pouch: {}", frequency.label())
+    }
+}
+
+impl Colour {
+    /// The wool's own texture colour (`DyeColor.getTextureDiffuseColor`,
+    /// `0xRRGGBB`, the values the pin's `DYES` table carries in
+    /// `horizon-client-render/src/block_entity_render.rs`): what the chest
+    /// renderer draws each frequency band with.
+    pub fn rgb(self) -> u32 {
+        match self {
+            Colour::White => 0xF9_FFFE,
+            Colour::Orange => 0xF9_801D,
+            Colour::Magenta => 0xC7_4EBD,
+            Colour::LightBlue => 0x3A_B3DA,
+            Colour::Yellow => 0xFE_D83D,
+            Colour::Lime => 0x80_C71F,
+            Colour::Pink => 0xF3_8BAA,
+            Colour::Gray => 0x47_4F52,
+            Colour::LightGray => 0x9D_9D97,
+            Colour::Cyan => 0x16_9C9C,
+            Colour::Purple => 0x89_32B8,
+            Colour::Blue => 0x3C_44AA,
+            Colour::Brown => 0x83_5432,
+            Colour::Green => 0x5E_7C16,
+            Colour::Red => 0xB0_2E26,
+            Colour::Black => 0x1D_1D21,
+        }
+    }
+}
+
+/// The chest's latch side, from its `facing` state property (the barrel
+/// template's six directions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    North,
+    South,
+    West,
+    East,
+    Up,
+    Down,
+}
+
+impl Face {
+    /// A `facing` property value; anything unknown reads as the barrel's
+    /// default, north.
+    pub fn from_name(name: &str) -> Face {
+        match name {
+            "south" => Face::South,
+            "west" => Face::West,
+            "east" => Face::East,
+            "up" => Face::Up,
+            "down" => Face::Down,
+            _ => Face::North,
+        }
+    }
+
+    /// The chest model's turn about y, in degrees, as the vanilla chest
+    /// renderer turns it (`Direction.toYRot`: south 0, west 90, north 180,
+    /// east 270; a vertical barrel facing has no horizontal turn).
+    pub fn y_rot(self) -> f32 {
+        match self {
+            Face::South => 0.0,
+            Face::West => 90.0,
+            Face::North => 180.0,
+            Face::East => 270.0,
+            Face::Up | Face::Down => 0.0,
+        }
+    }
+}
+
+/// What the chest renderer draws for one frame: the frequency's three wool
+/// colours, the latch side and whether the lid stands open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChestRender {
+    /// The three bands' texture colours, left to right.
+    pub bands: [u32; 3],
+    pub facing: Face,
+    pub open: bool,
+}
+
+/// The chest lid's x rotation, in radians, as vanilla's `ChestRenderer` sets
+/// it on the lid and lock parts (`chest_lid_x_rot`): 0 closed, −90° fully open.
+#[must_use]
+pub fn lid_x_rot(open: bool) -> f32 {
+    if open {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    }
+}
+
+/// The chest renderer's inputs: the band colours of `frequency`, and the
+/// latch side and lid state parsed from the block state text
+/// (`enderstorage:ender_chest[facing=north,open=false]`, as
+/// `block_state_string` writes it).
+#[must_use]
+pub fn chest_render(frequency: Frequency, state: &str) -> ChestRender {
+    ChestRender {
+        bands: [
+            frequency.left.rgb(),
+            frequency.middle.rgb(),
+            frequency.right.rgb(),
+        ],
+        facing: Face::from_name(state_property(state, "facing").unwrap_or("north")),
+        open: state_property(state, "open") == Some("true"),
+    }
+}
+
+/// Property `key` of a block state text (`id[a=b,c=d]`), None when the state
+/// has no such property.
+#[must_use]
+pub fn state_property<'a>(state: &'a str, key: &str) -> Option<&'a str> {
+    let properties = state.split_once('[')?.1.strip_suffix(']')?;
+    properties.split(',').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+/// Band `0..3`'s box on the chest's body, in texels (16 to a block), as
+/// `BlockEntityDrawContext::cube` takes them: three 2-texel stripes stacked from
+/// y 4 to 10, just outside the 14-wide chest model so no face z-fights it.
+#[must_use]
+pub fn band_box(band: usize) -> ([f32; 3], [f32; 3]) {
+    let low = 4.0 + 2.0 * band as f32;
+    ([0.5, low, 0.5], [15.5, low + 2.0, 15.5])
+}
+
+/// What the tank renderer draws for one frame: the frequency's three wool
+/// colours and how much of the tank is full.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankRender {
+    /// The three rings' texture colours, bottom to top.
+    pub bands: [u32; 3],
+    /// The fluid's share of the tank: 0.0 empty, 1.0 full.
+    pub level: f32,
+}
+
+/// The tank renderer's inputs: the ring colours of `frequency` and the fluid
+/// level of `amount` millibuckets, clamped to the tank's capacity.
+#[must_use]
+pub fn tank_render(frequency: Frequency, amount: i32) -> TankRender {
+    let kept = amount.clamp(0, TANK_CAPACITY);
+    TankRender {
+        bands: [
+            frequency.left.rgb(),
+            frequency.middle.rgb(),
+            frequency.right.rgb(),
+        ],
+        level: kept as f32 / TANK_CAPACITY as f32,
+    }
+}
+
+/// Ring `0..3`'s box around the tank's body, in texels (16 to a block), as
+/// `BlockEntityDrawContext::cube` takes them: three 2-texel rings stacked from
+/// y 5 to 13 with a texel between them, just outside the cauldron's 16-wide
+/// walls so no face z-fights them. The rings carry side faces only - a ring's
+/// top face would be a solid plate over the bowl.
+#[must_use]
+pub fn tank_band_box(band: usize) -> ([f32; 3], [f32; 3]) {
+    let low = 5.0 + 3.0 * band as f32;
+    ([-0.02, low, -0.02], [16.02, low + 2.0, 16.02])
+}
+
+/// The tank's fluid surface inside its bowl, in blocks (as
+/// `BlockEntityDrawContext::fluid_box` takes them), at `level` (the 0..1 share
+/// [`TankRender::level`] carries): None when empty. The bowl is 2..14 texels
+/// wide over a floor at y 4, so the box rises from just above that floor
+/// towards the rim at 16.
+#[must_use]
+pub fn tank_fluid_box(level: f32) -> Option<[f32; 6]> {
+    let level = level.clamp(0.0, 1.0);
+    if level <= 0.0 {
+        return None;
+    }
+    let top = (4.0 + level * 12.0).min(15.99);
+    Some([
+        2.01 / 16.0,
+        4.01 / 16.0,
+        2.01 / 16.0,
+        13.99 / 16.0,
+        top / 16.0,
+        13.99 / 16.0,
+    ])
 }
 
 /// What a click with the personal item on a chest or tank does to its
@@ -420,6 +632,15 @@ pub fn broken_drop_frequency(frequency: Frequency, anarchy: bool) -> (Frequency,
     } else {
         (frequency, false)
     }
+}
+
+/// The frequency a pick-blocked item carries (upstream
+/// `BlockEnderStorage.getCloneItemStack` → `createItem`): the block's
+/// frequency, colours-only in anarchy mode. Unlike a break, a pick never
+/// drops the personal item beside it.
+#[must_use]
+pub fn pick_block_frequency(frequency: Frequency, anarchy: bool) -> Frequency {
+    broken_drop_frequency(frequency, anarchy).0
 }
 
 /// One of the three colour bands.
@@ -893,6 +1114,69 @@ fn align_to<T: Clone>(entry: &mut Vec<Option<T>>, count: usize) {
 pub const TANK_CAPACITY: i32 = 16_000;
 /// A bucket, in millibuckets.
 pub const BUCKET: i32 = 1_000;
+/// One tick's eject into one neighbour: upstream `ejectLiquid` drains 100 mB
+/// from the shared tank per direction and keeps what the neighbour filled.
+pub const EJECT_PER_TICK: i32 = 100;
+
+/// Upstream `PressureState.update`: the tank is pressed while the strongest
+/// neighbour signal is non-zero, flipped by the dial's invert flag
+/// (`a_pressure = hasNeighborSignal(pos) != invert_redstone`).
+pub fn tank_pressure(signal: i32, invert: bool) -> bool {
+    (signal > 0) != invert
+}
+
+/// What one eject may move into one neighbour: the tick's [`EJECT_PER_TICK`]
+/// cap, the tank's contents and the neighbour's room, whichever is smallest.
+pub fn eject_amount(tank: &Tank, room: i32) -> i32 {
+    if tank.is_empty() {
+        return 0;
+    }
+    EJECT_PER_TICK.min(tank.amount).min(room.max(0))
+}
+
+/// Upstream `TileEnderTank.comparatorOutput`: what a comparator beside the tank
+/// reads - `14 * amount / capacity`, plus one while it holds anything
+/// (`+ (amount > 0 ? 1 : 0)`), so an empty tank is 0 and a full one 15.
+pub fn tank_comparator(tank: &Tank) -> i32 {
+    if tank.is_empty() {
+        return 0;
+    }
+    14 * tank.amount / TANK_CAPACITY + 1
+}
+
+/// The dial's gesture. Upstream's dial is the sub-hit 4 button, which the pin
+/// cannot address (`blocked(selection-subhit-region)`), so a sneaking click
+/// with an empty hand is the substitute: anything else is not the dial.
+pub fn dial_action(empty_hand: bool, sneaking: bool) -> bool {
+    empty_hand && sneaking
+}
+
+/// The dial's action-bar label.
+pub fn dial_label(invert: bool) -> &'static str {
+    if invert {
+        "Ender Tank redstone: inverted"
+    } else {
+        "Ender Tank redstone: normal"
+    }
+}
+
+/// The dial's swing in degrees: upright at the normal setting, a quarter
+/// turn when the dial inverts the redstone (upstream's `PressureState.invert`
+/// turns the valve). The draw context rotates the arm by this about the hub.
+pub fn dial_degrees(invert: bool) -> f32 {
+    if invert { 90.0 } else { 0.0 }
+}
+
+/// The dial's arm, in texels, before the swing: a thin bar standing up from
+/// the hub, just proud of the cauldron's south wall.
+pub fn dial_arm_box() -> ([f32; 3], [f32; 3]) {
+    ([7.5, 8.0, 16.4], [8.5, 13.5, 17.2])
+}
+
+/// The dial's hub, in texels: the fixed plate the arm turns on.
+pub fn dial_base_box() -> ([f32; 3], [f32; 3]) {
+    ([6.5, 6.5, 16.05], [9.5, 9.5, 16.8])
+}
 
 /// One fluid tank: a fluid id (`minecraft:water`, `minecraft:lava`, or a
 /// mod's own) and its amount in millibuckets. Empty is no fluid and 0.
@@ -1606,6 +1890,83 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_name_is_the_frequency_unless_it_is_the_default() {
+        assert_eq!(menu_name(Frequency::DEFAULT), None);
+        assert_eq!(
+            menu_name(Frequency::new(
+                Colour::Orange,
+                Colour::Orange,
+                Colour::Orange
+            ))
+            .as_deref(),
+            Some("Ender Chest: orange / orange / orange")
+        );
+        assert_eq!(
+            menu_name(Frequency::new(Colour::White, Colour::Blue, Colour::White)).as_deref(),
+            Some("Ender Chest: white / blue / white")
+        );
+    }
+
+    #[test]
+    fn the_chest_title_names_the_owner_so_owned_and_public_differ() {
+        let owner = 0x92e6929a00c0362a9283a73e1513fe86;
+        let owned = Frequency::DEFAULT.with_owner(owner);
+        assert_eq!(
+            menu_name(owned),
+            Some(format!(
+                "Ender Chest: white / white / white (owner {owner:032x})"
+            ))
+        );
+        assert_eq!(menu_name(Frequency::DEFAULT), None);
+        assert_ne!(menu_name(owned), menu_name(Frequency::DEFAULT));
+        let blue = Frequency::new(Colour::Blue, Colour::Blue, Colour::Blue);
+        assert_eq!(
+            menu_name(blue.with_owner(owner)),
+            Some(format!(
+                "Ender Chest: blue / blue / blue (owner {owner:032x})"
+            ))
+        );
+        assert_ne!(menu_name(blue.with_owner(owner)), menu_name(blue));
+    }
+
+    #[test]
+    fn the_pouch_title_is_the_frequency_unless_it_is_the_default() {
+        assert_eq!(pouch_menu_title(Frequency::DEFAULT), "Ender Pouch");
+        assert_eq!(
+            pouch_menu_title(Frequency::new(Colour::Cyan, Colour::Cyan, Colour::Cyan)),
+            "Ender Pouch: cyan / cyan / cyan"
+        );
+        assert_eq!(
+            pouch_menu_title(Frequency::new(Colour::White, Colour::Blue, Colour::White)),
+            "Ender Pouch: white / blue / white"
+        );
+    }
+
+    #[test]
+    fn the_pouch_title_names_the_owner_so_owned_and_public_differ() {
+        let owner = 0x92e6929a00c0362a9283a73e1513fe86;
+        let owned = Frequency::DEFAULT.with_owner(owner);
+        assert_eq!(
+            pouch_menu_title(owned),
+            format!("Ender Pouch: white / white / white (owner {owner:032x})")
+        );
+        assert_eq!(pouch_menu_title(Frequency::DEFAULT), "Ender Pouch");
+        assert_ne!(
+            pouch_menu_title(owned),
+            pouch_menu_title(Frequency::DEFAULT)
+        );
+        let blue = Frequency::new(Colour::Blue, Colour::Blue, Colour::Blue);
+        assert_eq!(
+            pouch_menu_title(blue.with_owner(owner)),
+            format!("Ender Pouch: blue / blue / blue (owner {owner:032x})")
+        );
+        assert_ne!(
+            pouch_menu_title(blue.with_owner(owner)),
+            pouch_menu_title(blue)
+        );
+    }
+
+    #[test]
     fn frequency_bands_and_cycle() {
         assert_eq!(Frequency::DEFAULT.band(Band::Left), Colour::White);
         let red_left = Frequency::DEFAULT.with(Band::Left, Colour::Red);
@@ -2020,6 +2381,18 @@ f blue,blue,blue
     }
 
     #[test]
+    fn a_pick_block_takes_the_frequency_and_anarchy_strips_the_owner() {
+        // Upstream BlockEnderStorage.getCloneItemStack/createItem: the picked
+        // item carries the block's frequency as-is at the default, and in
+        // anarchy mode it is colours-only (no personal item drops on a pick).
+        let owned = RED.with_owner(7);
+        assert_eq!(pick_block_frequency(owned, false), owned);
+        assert_eq!(pick_block_frequency(owned, true), RED);
+        assert_eq!(pick_block_frequency(RED, true), RED);
+        assert_eq!(pick_block_frequency(RED, false), RED);
+    }
+
+    #[test]
     fn anarchy_break_strips_owner_and_drops_the_personal_item() {
         // Upstream BlockEnderStorage.createItem/getDrops: in anarchy mode
         // the dropped item is colours-only, and an owned frequency also
@@ -2397,5 +2770,271 @@ mod tank_tests {
         );
         assert_eq!(outside_throw_amount(9, true), 1, "right click throws one");
         assert_eq!(outside_throw_amount(0, false), 0);
+    }
+
+    #[test]
+    fn every_colour_has_its_wool_texture_colour() {
+        assert_eq!(Colour::White.rgb(), 0xF9_FFFE);
+        assert_eq!(Colour::Blue.rgb(), 0x3C_44AA);
+        assert_eq!(Colour::Red.rgb(), 0xB0_2E26);
+        assert_eq!(Colour::Black.rgb(), 0x1D_1D21);
+        let mut all: Vec<u32> = Colour::ALL.into_iter().map(Colour::rgb).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 16, "the sixteen colours stay distinct");
+    }
+
+    #[test]
+    fn the_band_colours_are_the_frequencys_three_colours() {
+        let render = chest_render(
+            Frequency::new(Colour::Blue, Colour::White, Colour::Red),
+            "enderstorage:ender_chest[facing=north,open=false]",
+        );
+        assert_eq!(
+            render.bands,
+            [Colour::Blue.rgb(), Colour::White.rgb(), Colour::Red.rgb()]
+        );
+        assert_eq!(render.facing, Face::North);
+        assert!(!render.open);
+    }
+
+    #[test]
+    fn the_state_text_gives_the_facing_and_whether_the_lid_is_open() {
+        let state = "enderstorage:ender_chest[facing=east,open=true]";
+        assert_eq!(state_property(state, "facing"), Some("east"));
+        assert_eq!(state_property(state, "open"), Some("true"));
+        assert_eq!(state_property(state, "axis"), None);
+        assert_eq!(state_property("enderstorage:ender_chest", "facing"), None);
+        let render = chest_render(Frequency::DEFAULT, state);
+        assert_eq!((render.facing, render.open), (Face::East, true));
+        let bare = chest_render(Frequency::DEFAULT, "enderstorage:ender_chest");
+        assert_eq!(
+            (bare.facing, bare.open),
+            (Face::North, false),
+            "no properties reads as a closed north chest"
+        );
+    }
+
+    #[test]
+    fn the_facing_turns_the_chest_model_like_the_vanilla_renderer() {
+        assert_eq!(Face::South.y_rot(), 0.0);
+        assert_eq!(Face::West.y_rot(), 90.0);
+        assert_eq!(Face::North.y_rot(), 180.0);
+        assert_eq!(Face::East.y_rot(), 270.0);
+        assert_eq!(Face::Up.y_rot(), 0.0, "a vertical latch has no turn");
+        assert_eq!(Face::from_name("wat"), Face::North, "unknown reads north");
+    }
+
+    #[test]
+    fn the_lid_turns_ninety_degrees_when_open() {
+        assert_eq!(lid_x_rot(false), 0.0);
+        assert_eq!(lid_x_rot(true), -std::f32::consts::FRAC_PI_2);
+    }
+
+    #[test]
+    fn the_lid_steps_a_tenth_per_tick_toward_the_open_state() {
+        assert!((lid_step(0.0, true) - 0.1).abs() < 1e-6);
+        assert_eq!(lid_step(1.0, true), 1.0, "never past the target");
+        assert!((lid_step(1.0, false) - 0.9).abs() < 1e-6);
+        assert_eq!(lid_step(0.05, false), 0.0, "the step never overshoots zero");
+    }
+
+    #[test]
+    fn the_lid_frame_interpolates_the_ticks_through_the_vanilla_curve() {
+        assert_eq!(lid_x_rot_at(0.0), 0.0);
+        assert_eq!(lid_x_rot_at(1.0), -std::f32::consts::FRAC_PI_2);
+        // The cubic front-loads the turn: the half-open lid is most of the way.
+        let quarter = lid_x_rot_at(0.25);
+        let half = lid_x_rot_at(0.5);
+        assert!(quarter > half, "more open is further turned: {quarter} vs {half}");
+        assert!(half < -std::f32::consts::FRAC_PI_2 * 0.8, "the cubic front-loads: {half}");
+    }
+
+    #[test]
+    fn the_bands_stack_up_the_chests_body_outside_its_model() {
+        assert_eq!(band_box(0), ([0.5, 4.0, 0.5], [15.5, 6.0, 15.5]));
+        assert_eq!(band_box(1).0[1], band_box(0).1[1], "the stripes touch");
+        assert_eq!(band_box(2).1[1], 10.0);
+        for band in 0..3 {
+            let (from, to) = band_box(band);
+            assert!(from[0] < 1.0 && to[0] > 15.0, "outside the 14-wide model");
+        }
+    }
+
+    #[test]
+    fn the_tank_bands_are_the_frequencys_three_colours() {
+        let render = tank_render(Frequency::new(Colour::Blue, Colour::White, Colour::Red), 0);
+        assert_eq!(
+            render.bands,
+            [Colour::Blue.rgb(), Colour::White.rgb(), Colour::Red.rgb()]
+        );
+        assert_eq!(render.level, 0.0, "an empty tank shows no fluid level");
+    }
+
+    #[test]
+    fn the_tank_level_is_the_amounts_share_of_its_capacity() {
+        assert_eq!(tank_render(Frequency::DEFAULT, 8_000).level, 0.5);
+        assert_eq!(tank_render(Frequency::DEFAULT, TANK_CAPACITY).level, 1.0);
+        assert_eq!(
+            tank_render(Frequency::DEFAULT, TANK_CAPACITY * 2).level,
+            1.0,
+            "more than full stays full"
+        );
+        assert_eq!(tank_render(Frequency::DEFAULT, -5).level, 0.0);
+    }
+
+    #[test]
+    fn the_tank_bands_ring_the_cauldron_outside_its_walls() {
+        assert_eq!(tank_band_box(0), ([-0.02, 5.0, -0.02], [16.02, 7.0, 16.02]));
+        assert!(
+            tank_band_box(1).0[1] > tank_band_box(0).1[1],
+            "the rings stand apart, unlike the chest's touching stripes"
+        );
+        assert_eq!(tank_band_box(2).1[1], 13.0);
+        for band in 0..3 {
+            let (from, to) = tank_band_box(band);
+            assert!(
+                from[0] < 0.0 && to[0] > 16.0,
+                "outside the cauldron's walls"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tank_fluid_box_rises_with_the_level_and_is_none_when_empty() {
+        assert_eq!(
+            tank_fluid_box(tank_render(Frequency::DEFAULT, 0).level),
+            None
+        );
+        assert_eq!(tank_fluid_box(-0.5), None);
+        let half = tank_fluid_box(tank_render(Frequency::DEFAULT, 8_000).level)
+            .expect("half a tank has a surface");
+        assert!(
+            (half[4] - 10.0 / 16.0).abs() < 1e-6,
+            "half full puts the surface at y 10 texels, got {}",
+            half[4]
+        );
+        assert!(
+            half[0] >= 2.0 / 16.0 && half[3] <= 14.0 / 16.0,
+            "inside the bowl"
+        );
+        let full = tank_fluid_box(tank_render(Frequency::DEFAULT, TANK_CAPACITY).level)
+            .expect("a full tank has a surface");
+        assert!(full[4] > half[4], "a fuller tank stands higher");
+        assert!(full[4] < 1.0, "the surface stays below the rim's top");
+    }
+
+    #[test]
+    fn the_tank_pressure_is_the_signal_flipped_by_the_dial() {
+        // Upstream `PressureState.update`: a_pressure = hasNeighborSignal(pos) != invert_redstone.
+        assert!(
+            !tank_pressure(0, false),
+            "no signal, dial normal: no pressure"
+        );
+        assert!(tank_pressure(15, false), "a signal presses");
+        assert!(tank_pressure(1, false), "any signal presses");
+        assert!(
+            !tank_pressure(15, true),
+            "the dial inverts a signal to no pressure"
+        );
+        assert!(
+            tank_pressure(0, true),
+            "the dial inverts no signal to pressure"
+        );
+    }
+
+    #[test]
+    fn an_eject_moves_a_hundred_at_most_into_one_neighbour() {
+        let stocked = Tank::new("minecraft:water", 5_000);
+        assert_eq!(
+            eject_amount(&stocked, 1_000),
+            EJECT_PER_TICK,
+            "the tick cap"
+        );
+        assert_eq!(eject_amount(&stocked, 40), 40, "the neighbour's room");
+        assert_eq!(
+            eject_amount(&Tank::new("minecraft:water", 30), 1_000),
+            30,
+            "the tank's contents"
+        );
+        assert_eq!(eject_amount(&Tank::EMPTY, 1_000), 0, "nothing to move");
+        assert_eq!(eject_amount(&stocked, -5), 0, "no negative move");
+        assert_eq!(
+            eject_amount(&stocked, 0),
+            0,
+            "a full neighbour takes nothing"
+        );
+    }
+
+    #[test]
+    fn the_dial_swings_when_inverted() {
+        // The 0.2.19 table's `not ported` row: the renderer draws the rings,
+        // not the dial. The swing is a quarter turn of the arm about the hub
+        // when `PressureState.invert` is on; the arm and hub boxes are fixed.
+        assert_eq!(dial_degrees(false), 0.0, "the normal dial stands upright");
+        assert_eq!(
+            dial_degrees(true),
+            90.0,
+            "the inverted dial turns a quarter"
+        );
+        let (arm_from, arm_to) = dial_arm_box();
+        assert!(arm_to[1] > arm_from[1], "the arm stands up from its pivot");
+        assert!(
+            arm_from[2] > 16.0,
+            "the dial stands proud of the cauldron's wall"
+        );
+        let (base_from, base_to) = dial_base_box();
+        assert!(
+            base_from[0] < arm_from[0] && base_to[0] > arm_to[0],
+            "the hub is wider than the arm it turns"
+        );
+        assert!(base_from[2] > 16.0, "the hub stands proud too");
+    }
+
+    #[test]
+    fn the_dial_is_the_sneaking_empty_hand_and_reads_back() {
+        // Upstream's dial is the sub-hit 4 button; the pin has no sub-hit, so the
+        // substitute gesture is a sneaking click with an empty hand.
+        assert!(dial_action(true, true));
+        assert!(!dial_action(false, true), "a held item is not the dial");
+        assert!(!dial_action(true, false), "a plain click is not the dial");
+        assert_eq!(dial_label(false), "Ender Tank redstone: normal");
+        assert_eq!(dial_label(true), "Ender Tank redstone: inverted");
+    }
+
+    #[test]
+    fn a_comparator_reads_the_tank_as_upstream_does() {
+        // Upstream `TileEnderTank.comparatorOutput` (javap): amount = the storage's
+        // fluid amount; answer = 14 * amount / capacity + (amount > 0 ? 1 : 0).
+        assert_eq!(tank_comparator(&Tank::EMPTY), 0, "an empty tank reads 0");
+        assert_eq!(
+            tank_comparator(&Tank::new("minecraft:water", 1)),
+            1,
+            "any fluid reads at least 1"
+        );
+        assert_eq!(
+            tank_comparator(&Tank::new("minecraft:water", 8_000)),
+            8,
+            "half a tank is 14 * 8000 / 16000 + 1"
+        );
+        assert_eq!(
+            tank_comparator(&Tank::new("minecraft:water", TANK_CAPACITY)),
+            15,
+            "a full tank reads 15, not 16"
+        );
+        // A comparator's range, and a reading that never falls as the tank fills.
+        let mut last = 0;
+        for amount in (0..=TANK_CAPACITY).step_by(250) {
+            let value = tank_comparator(&Tank::new("minecraft:water", amount));
+            assert!(
+                (0..=15).contains(&value),
+                "the reading {value} at {amount} is outside a comparator's range"
+            );
+            assert!(
+                value >= last,
+                "the reading fell from {last} to {value} at {amount}"
+            );
+            last = value;
+        }
     }
 }

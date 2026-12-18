@@ -20,11 +20,14 @@
 //! | `block_entity_container` (16/17) | `Registrar::block_container` in [`Mod::register`] |
 //! | `block_entity_fluids` (54) | `Registrar::block_fluids` in [`Mod::register`] |
 //! | `block_entity_tick` (17) | `BlockEntityPart::block_entity_tick` on both Parts |
+//! | custom chest renderer (`block_entity_submit`, NeoForge `EntityRenderersEvent.RegisterRenderers`) | `BlockEntityPart::block_entity_submit` on `support::ChestEntity` (the chest model, the frequency's wool bands, the lid turned by the `open` state) |
+//! | `block_entity_update_tag` (the client's copy of a block entity) | `BlockEntityPart::block_entity_update_tag` on `support::ChestEntity` (the frequency the renderer draws) |
 //! | `right_click_block` (21) | [`Mod::right_click_block`] |
 //! | `bucket_empty` (179) | [`Mod::fill_bucket`] |
 //! | `place_block` (14) | `ItemPart::on_block_placed_by` on `support::Placed` |
 //! | `destroy_block` (14) | [`Mod::break_block`] |
 //! | `loot_drops` (75) | [`Mod::loot_drops`] |
+//! | pick-block (`getCloneItemStack`) | `BlockPart::clone_item_stack` on `support::Chest`/`support::TankPart` |
 //! | `explosion_detonate` (22) | [`Mod::explosion_detonate`] |
 //! | `world_lifecycle` (v1) | [`Mod::world_lifecycle`] |
 //! | `server_tick` (4) | [`Mod::server_tick`] |

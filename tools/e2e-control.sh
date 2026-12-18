@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Unmodded control for EnderStorage: the same Nightly (CONTROL_GAME, exported by
-# launcher-game.sh env) without this package must refuse every mod id. The
+# hosted workflow env (gh-slice.sh)) without this package must refuse every mod id. The
 # modded legs prove the ids come from the package, not from vanilla.
 #
 # SELFTEST=1 inverts the expectation (the control must accept the ids), so the
@@ -8,8 +8,8 @@
 set -euo pipefail
 export LC_ALL=C
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/enderstorage
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 GAME=${CONTROL_GAME:-${GAME:-}}
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-11cd443/horizon-ctl}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
@@ -18,7 +18,7 @@ SELFTEST=${SELFTEST:-0}
 WORLD=EnderStorageControl
 KEEP=${KEEP:-0}
 
-[ -n "$GAME" ] && [ -x "$GAME" ] || { echo "FAIL: CONTROL_GAME is not executable: ${GAME:-unset} (run launcher-game.sh env enderstorage)" >&2; echo "EXIT:1"; exit 1; }
+[ -n "$GAME" ] && [ -x "$GAME" ] || { echo "FAIL: CONTROL_GAME is not executable: ${GAME:-unset} (run hosted workflow env (gh-slice.sh) enderstorage)" >&2; echo "EXIT:1"; exit 1; }
 [ -x "$CTL" ] || { echo "FAIL: missing horizon-ctl: $CTL" >&2; echo "EXIT:1"; exit 1; }
 [ -d "$RES/assets" ] || { echo "FAIL: missing prepared resources: $RES" >&2; echo "EXIT:1"; exit 1; }
 

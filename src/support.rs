@@ -22,23 +22,28 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
-    BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTicksEvent, BlockPart,
-    BlockState, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component,
-    Compound, Config as ModConfig, ConfigFile, ConfigKind, FLUIDS, Flow, FluidIdentity,
-    FluidResource, FluidStack, GameMode, Hand, Host, HostSide, HostTransaction, Identifier,
-    InstanceDirectory, InteractionResult, ItemKey, ItemPlace, ItemResource, ItemStack, LevelRef,
+    AnalogOutputEvent, BlockEntityPart, BlockEntityRef, BlockEntitySubmitEvent,
+    BlockEntityTickEvent, BlockEntityTicksEvent, BlockEntityUpdateTagEvent, BlockPart, BlockState,
+    ClientHost, CloneItemStackEvent, Command, CommandArgumentValue, CommandInvocation,
+    CommandSource, Component, Compound, Config as ModConfig, ConfigFile, ConfigKind, CubeFace,
+    FLUIDS, Flow, FluidBoxOptions, FluidIdentity, FluidResource, FluidStack, GameMode, Hand,
+    HasAnalogOutputEvent, Host, HostSide, HostTransaction, Identifier, InstanceDirectory,
+    InteractionResult, ItemKey, ItemPlace, ItemResource, ItemStack, LevelHost, LevelRef,
     MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking, ModContainer,
-    ModFluidTanks, PlayerRef, RegisterConfigsEvent, Registrar, RegistrationContext,
-    RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text, Transaction,
-    WorldLifecycleEvent, WorldPhase,
+    ModFluidTanks, NeighbourUpdate, PlayerRef, RegisterConfigsEvent, Registrar,
+    RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag,
+    Text, Transaction, WorldLifecycleEvent, WorldPhase,
 };
 
 use crate::runtime::{
     BUCKET, Band, Colour, DEFAULT_PERSONAL_ITEM, Frequency, PouchMove, SLOTS, Slot, StackShape,
-    Store, TANK_CAPACITY, Tank, TankStore, anarchy_mode, broken_drop_frequency, bucket_swap,
-    commit, commit_tank, gather_amounts, may_read, menu_rows, outside_throw_amount,
-    personal_action, personal_item, pouch_bind_frequency, pouch_click, storage_size, switch,
-    switch_tank, sync, sync_tank, tank_write,
+    Store, TANK_CAPACITY, Tank, TankStore, anarchy_mode, band_box, broken_drop_frequency,
+    bucket_swap, chest_render, commit, commit_tank, dial_action, dial_arm_box, dial_base_box,
+    dial_degrees, dial_label, eject_amount, gather_amounts, lid_x_rot, may_read, menu_name,
+    menu_rows, outside_throw_amount, personal_action, personal_item, pick_block_frequency,
+    pouch_bind_frequency, pouch_click, pouch_menu_title, storage_size, switch, switch_tank, sync,
+    sync_tank, tank_band_box, tank_comparator, tank_fluid_box, tank_pressure, tank_render,
+    tank_write,
 };
 
 /// The chest block and its item; the tank block and its item (each pair shares one id).
@@ -532,6 +537,10 @@ struct Core {
     /// The configured personal item id from the same file (upstream default
     /// `minecraft:diamond`, until `config_loading` hands the file back).
     personal: String,
+    /// Each tank block's comparator value, by (dimension, position): a
+    /// `LevelHost` cannot read a block entity, so the tank's tick publishes
+    /// what a comparator beside it must read (`analog_output`).
+    tank_analog: HashMap<(String, [i32; 3]), i32>,
     dirty: bool,
     tanks_dirty: bool,
     ticks: u64,
@@ -552,6 +561,7 @@ impl Default for Core {
             pouches: HashMap::new(),
             anarchy: false,
             personal: DEFAULT_PERSONAL_ITEM.to_owned(),
+            tank_analog: HashMap::new(),
             dirty: false,
             tanks_dirty: false,
             ticks: 0,
@@ -662,6 +672,36 @@ fn set_be_frequency(nbt: &mut Compound, frequency: Frequency) {
     );
 }
 
+/// What a client gets of a chest: its frequency, so the renderer draws the
+/// right bands. The pin sends no tag of a mod block entity unless the mod
+/// answers `block_entity_update_tag` (`BlockEntity.getUpdateTag` is the mod's).
+pub fn update_tag(event: &mut BlockEntityUpdateTagEvent<'_>) -> Option<Compound> {
+    Some(frequency_tag(read_frequency(&event.entity.nbt)))
+}
+
+/// What a client gets of a tank: its frequency, its tank and the dial's
+/// invert flag, so the renderer draws the right rings, fluid level and dial
+/// swing. The tank compound is sent in the declaration's own `fluids` shape,
+/// which the client's copy reads back with `read_be_tank` exactly as the
+/// server's does; the flag is upstream's own `invert_redstone` key.
+pub fn update_tank_tag(event: &mut BlockEntityUpdateTagEvent<'_>) -> Option<Compound> {
+    let mut tag = frequency_tag(read_frequency(&event.entity.nbt));
+    write_be_tank(&mut tag, &read_be_tank(&event.entity.nbt));
+    set_be_invert(&mut tag, be_invert(&event.entity.nbt));
+    Some(tag)
+}
+
+/// One frequency as the client tag carries it: the same `frequency` string the
+/// saved compound holds, so the client's merge reads it back unchanged.
+fn frequency_tag(frequency: Frequency) -> Compound {
+    let mut tag = Compound::new();
+    tag.insert(
+        "frequency".into(),
+        Tag::String(frequency.text().as_str().into()),
+    );
+    tag
+}
+
 /// The chest's uid, made and kept on first use.
 fn be_uid(nbt: &mut Compound) -> u64 {
     if let Some(Tag::Long(uid)) = nbt.get(&"uid".into()) {
@@ -682,6 +722,15 @@ fn be_band(nbt: &Compound) -> Band {
 
 fn set_be_band(nbt: &mut Compound, band: Band) {
     nbt.insert("band".into(), Tag::Byte(band.index() as i8));
+}
+
+/// The dial's invert flag, under upstream's own NBT key (`invert_redstone`).
+fn be_invert(nbt: &Compound) -> bool {
+    matches!(nbt.get(&"invert_redstone".into()), Some(Tag::Byte(1)))
+}
+
+fn set_be_invert(nbt: &mut Compound, invert: bool) {
+    nbt.insert("invert_redstone".into(), Tag::Byte(i8::from(invert)));
 }
 
 /// The entity's first tank, as the fluid declaration keeps it under `fluids`.
@@ -860,6 +909,7 @@ fn close_world(save: bool) {
         state.pending.clear();
         state.broken.clear();
         state.pouches.clear();
+        state.tank_analog.clear();
         state.dirty = false;
         state.tanks_dirty = false;
     }
@@ -956,6 +1006,33 @@ pub fn declare_commands(commands: &mut Vec<Command>) {
     commands.push(Command::new("enderstorage info <pos:block_pos>"));
 }
 
+/// The pick-block item for the block at `event.pos` (upstream
+/// `BlockEnderStorage.getCloneItemStack` → `createItem`): one of the block's
+/// own item carrying its frequency, colours-only in anarchy mode
+/// (`runtime::pick_block_frequency`). No block entity there keeps the game's
+/// item (upstream answers empty; unreachable for this mod's blocks, which
+/// always carry their entity).
+fn clone_pick(
+    host: &dyn Host,
+    event: &CloneItemStackEvent<'_>,
+    block_id: &str,
+    item_id: &str,
+) -> Option<ItemStack> {
+    let level = host.level(event.dimension.key().id())?;
+    let entity = our_entity(
+        host,
+        level,
+        [event.pos.x, event.pos.y, event.pos.z],
+        block_id,
+    )?;
+    let frequency = pick_block_frequency(read_frequency(&entity.data(host)?), anarchy());
+    let key = Identifier::parse(item_id)
+        .ok()
+        .and_then(|id| host.item_key(&id))?;
+    let mut stack = ItemStack::new(key, 1)?;
+    write_stack_frequency(&mut stack, frequency).then_some(stack)
+}
+
 /// The chest's Part: it ticks, and each server tick merges its slots with the shared store.
 pub struct Chest;
 
@@ -970,6 +1047,16 @@ impl BlockPart for Chest {
         event: &mut mod_api::ContentsChangedEvent,
     ) {
         on_contents_changed(host, event.pos);
+    }
+
+    /// Pick-block (upstream `getCloneItemStack`): the picked chest item
+    /// carries this chest's frequency (colours-only in anarchy mode).
+    fn clone_item_stack(
+        &self,
+        host: &dyn Host,
+        event: &mut CloneItemStackEvent<'_>,
+    ) -> Option<ItemStack> {
+        clone_pick(host, event, BLOCK, ITEM)
     }
 }
 
@@ -991,13 +1078,157 @@ impl BlockEntityPart for ChestEntity {
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         tick_chest(host, event);
     }
+
+    /// What a client gets of the chest: its frequency, so the renderer can draw
+    /// its bands (`BlockEntity.getUpdateTag`).
+    fn block_entity_update_tag(
+        &self,
+        event: &mut BlockEntityUpdateTagEvent<'_>,
+    ) -> Option<Compound> {
+        update_tag(event)
+    }
+
+    /// The custom chest renderer (notes gap 5): the chest model with the ender
+    /// chest texture, its lid turned by the `open` state, and the frequency's
+    /// three wool bands across the body. Upstream draws the chest with its own
+    /// renderer (a `ChestRenderer` subclass); the pin's
+    /// `BlockEntityRenderer.submit` is this hook, and it is handed the block
+    /// entity the server sent (its frequency lives in `entity.nbt`) and the
+    /// block state (`facing`, `open`). The chest's block model is empty - a
+    /// chest has always been drawn by its block entity renderer - so this Part
+    /// draws the whole chest: vanilla's chest model layer, turned as the vanilla
+    /// chest renderer turns it, and the bands in their wool colours.
+    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+        let frequency = read_frequency(&event.entity.nbt);
+        let state = host.block_state_string(event.state).unwrap_or_default();
+        let render = chest_render(frequency, &state);
+        let light = event.draw.light();
+        event.draw.push();
+        // Full bright (sky 15, block 15): the bands are a readout, so the frame's
+        // light - the End's is dim - must not decide their pixel colour.
+        event.draw.set_light(0xFFF0);
+        // The vanilla chest renderer's frame: the model turned about the block's
+        // centre by the facing's y rotation (`ChestRenderer.render`).
+        event
+            .draw
+            .rotate_about([0.0, 1.0, 0.0], -render.facing.y_rot(), [0.5, 0.0, 0.5]);
+        if let Some(mut model) = host.bake_layer("minecraft:chest#main") {
+            let lid = lid_x_rot(render.open);
+            for name in ["lid", "lock"] {
+                if let Some(part) = model.get_child_mut(name) {
+                    part.x_rot = lid;
+                }
+            }
+            let _ = event
+                .draw
+                .model_part(&model, "entity/chest/ender", 0xFFFFFF);
+        }
+        // The frequency bands across the body, in their wool colours (vanilla
+        // sprites are named without a namespace, as the hook's doc shows:
+        // `block/stone`).
+        let face = CubeFace::new("block/white_wool");
+        for (band, colour) in render.bands.iter().enumerate() {
+            let (from, to) = band_box(band);
+            let _ = event.draw.cube(from, to, [Some(face); 6], *colour);
+        }
+        event.draw.set_light(light);
+        event.draw.pop();
+    }
+}
+
+/// The tank's renderer (notes gap 5, tank half): the frequency's three wool
+/// rings around the cauldron's body and the fluid's level in its bowl, read
+/// from the client copy the update tag sent. Unlike the chest's empty model,
+/// the tank's block model is the cauldron template and draws itself; this adds
+/// to it. Upstream's `RenderTileEnderTank` draws the tank model, its three
+/// wool buttons and the synced fluid, which is the same readout.
+fn submit_tank(host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+    let tank = read_be_tank(&event.entity.nbt);
+    let render = tank_render(read_frequency(&event.entity.nbt), tank.amount);
+    let invert = be_invert(&event.entity.nbt);
+    let light = event.draw.light();
+    event.draw.push();
+    // Full bright (sky 15, block 15): the rings and the fluid are a readout,
+    // so the frame's light - the End's is dim - must not decide their colour.
+    event.draw.set_light(0xFFF0);
+    let face = CubeFace::new("block/white_wool");
+    for (band, colour) in render.bands.iter().enumerate() {
+        let (from, to) = tank_band_box(band);
+        // Side faces only: a ring's top face would be a solid plate over the bowl.
+        let _ = event.draw.cube(
+            from,
+            to,
+            [None, None, Some(face), Some(face), Some(face), Some(face)],
+            *colour,
+        );
+    }
+    if let Some(bounds) = tank_fluid_box(render.level)
+        && let Some(fluid) = tank.fluid.as_deref()
+        && let Some(key) = host.fluid_key(fluid)
+    {
+        let stack = FluidStack::new(key, tank.amount.unsigned_abs());
+        // The sum of every face is the tank's contents; the bottom sits on the
+        // bowl's floor (never drawn), and the sprite's own UV shrink ratio is
+        // not asked of the host here - 0.0 draws the still fluid unshrunk
+        // (recorded simplification).
+        let _ = event
+            .draw
+            .fluid_box(&stack, bounds, FluidBoxOptions::new(false, 0.0));
+    }
+    // The dial (the 0.2.19 table's `not ported` row): the fixed hub and the arm
+    // swung by the invert flag the update tag carries, on the cauldron's south
+    // wall (the template has no facing, so the dial keeps one side - a
+    // recorded simplification). The arm is drawn upright and the pose turns
+    // it a quarter when inverted, as upstream's valve turns.
+    let (base_from, base_to) = dial_base_box();
+    let _ = event
+        .draw
+        .cube(base_from, base_to, [Some(face); 6], 0x303030);
+    event.draw.push();
+    event
+        .draw
+        .rotate_about([0.0, 0.0, 1.0], dial_degrees(invert), [0.5, 0.5, 1.0]);
+    let (arm_from, arm_to) = dial_arm_box();
+    let _ = event.draw.cube(arm_from, arm_to, [Some(face); 6], 0xFF2020);
+    event.draw.pop();
+    event.draw.set_light(light);
+    event.draw.pop();
 }
 
 /// The tank's Part: the same, for the shared fluid.
 pub struct TankPart;
 
 #[mod_api::horizon_part]
-impl BlockPart for TankPart {}
+impl BlockPart for TankPart {
+    /// Pick-block (upstream `getCloneItemStack`): the picked tank item
+    /// carries this tank's frequency (colours-only in anarchy mode).
+    fn clone_item_stack(
+        &self,
+        host: &dyn Host,
+        event: &mut CloneItemStackEvent<'_>,
+    ) -> Option<ItemStack> {
+        clone_pick(host, event, TANK, TANK_ITEM)
+    }
+
+    /// Upstream `BlockEnderStorage.hasAnalogOutputSignal`: every ender storage
+    /// block feeds a comparator. This Part is only on the tank block.
+    fn has_analog_output(&self, _level: &dyn LevelHost, event: &mut HasAnalogOutputEvent) {
+        event.output = true;
+    }
+
+    /// Upstream `TileEnderTank.comparatorOutput`: the tank's fill as a
+    /// comparator signal (`runtime::tank_comparator`). A `LevelHost` cannot
+    /// read the block entity, so the tank's tick publishes its value by
+    /// position and this reads that map.
+    fn analog_output(&self, _level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let dimension = event.dimension.key().id().to_owned();
+        event.output = core()
+            .as_ref()
+            .and_then(|state| state.tank_analog.get(&(dimension, pos)).copied())
+            .unwrap_or(0);
+    }
+}
 
 /// The tank's block-entity Part, separate from its block Part for the same reason.
 pub struct TankEntity;
@@ -1013,6 +1244,21 @@ impl BlockEntityPart for TankEntity {
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         tick_tank(host, event);
+    }
+
+    /// What a client gets of the tank: its frequency and its tank, so the
+    /// renderer draws the right rings and fluid level (`BlockEntity.getUpdateTag`).
+    fn block_entity_update_tag(
+        &self,
+        event: &mut BlockEntityUpdateTagEvent<'_>,
+    ) -> Option<Compound> {
+        update_tank_tag(event)
+    }
+
+    /// The custom tank renderer: the frequency's wool rings and the fluid level,
+    /// drawn over the cauldron template the block model already draws.
+    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+        submit_tank(host, event);
     }
 }
 
@@ -1050,7 +1296,7 @@ impl mod_api::ItemPart for Pouch {
             .open_menu(
                 event.player,
                 u8::try_from(menu_rows(declared_slots())).unwrap_or(3),
-                Text::literal("Ender Pouch"),
+                Text::literal(pouch_menu_title(frequency)),
                 items,
                 MenuReplace::CloseFirst,
             )
@@ -1600,6 +1846,7 @@ fn tick_chest(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
     let uid = be_uid(&mut event.entity.nbt);
     let current = stored_slots(&*host, &event.entity.items);
     let mut out = current.clone();
+    let mut resync = false;
     {
         let mut guard = core();
         let state = guard.get_or_insert_with(Core::default);
@@ -1625,6 +1872,10 @@ fn tick_chest(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
                 out = items;
                 set_be_frequency(&mut event.entity.nbt, wanted);
                 frequency = wanted;
+                // The renderer reads the frequency from the client's copy, and a
+                // block entity write alone sends nothing: re-send the block and
+                // its update tag, as `Level.sendBlockUpdated` does.
+                resync = true;
             }
         }
         register_mirror(state, frequency, uid, &dimension, pos);
@@ -1638,6 +1889,9 @@ fn tick_chest(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
     }
     if out != current {
         event.entity.items = stacks(&*host, &out);
+    }
+    if resync {
+        host.block_entity_sync(pos);
     }
 }
 
@@ -1654,6 +1908,10 @@ fn tick_tank(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
     let held = read_be_tank(&event.entity.nbt);
     let mut current = held.clone();
     let mut switched: Option<Tank> = None;
+    // What the tank holds once this tick is done (the merge, then any eject):
+    // the value a comparator beside it must read.
+    let mut displayed;
+    let resync;
     {
         let mut guard = core();
         let state = guard.get_or_insert_with(Core::default);
@@ -1692,8 +1950,132 @@ fn tick_tank(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         if written.write {
             write_be_tank(&mut event.entity.nbt, &written.tank);
         }
-        state.tank_snapshots.insert(uid, written.tank);
+        // The client copy holds the last tag sent: re-send the block when the
+        // switch or the merge changed what it should draw (the rings follow the
+        // frequency, the level the fluid). The first tick after a chunk load has
+        // no previous snapshot and needs no resend - the chunk send carried it.
+        let changed = switched.is_some()
+            || state
+                .tank_snapshots
+                .get(&uid)
+                .is_some_and(|old| *old != written.tank);
+        state.tank_snapshots.insert(uid, written.tank.clone());
+        displayed = written.tank;
+        resync = changed;
     }
+    if resync {
+        host.block_entity_sync(pos);
+    }
+    // Redstone control (upstream `PressureState` + `ejectLiquid`): the tank is
+    // pressed while its neighbour signal is non-zero (the dial inverts that),
+    // and a pressed tank pushes up to 100 mB per tick from the shared tank
+    // into every adjacent fluid handler.
+    let invert = be_invert(&event.entity.nbt);
+    if let Some(level) = host.level(host.dimension()) {
+        let signal = level.best_neighbor_signal(&*host, pos).unwrap_or(0);
+        if tank_pressure(signal, invert) && eject_to_neighbours(host, level, pos, frequency) {
+            let tank = {
+                let mut guard = core();
+                match guard.as_mut() {
+                    Some(state) => {
+                        let tank = state.tanks.tank(frequency);
+                        // The entity now holds the store's tank, so its snapshot must be
+                        // the same value: a stale snapshot would read the eject as a local
+                        // change and subtract it from the store a second time.
+                        state.tank_snapshots.insert(uid, tank.clone());
+                        tank
+                    }
+                    None => Tank::EMPTY,
+                }
+            };
+            write_be_tank(&mut event.entity.nbt, &tank);
+            displayed = tank;
+        }
+        publish_tank_analog(host, pos, &displayed);
+    }
+}
+
+/// Keep a comparator beside the tank current: a `LevelHost` cannot read the
+/// block entity, so the tank's tick records the analog value by position in
+/// `Core.tank_analog` and, when it changes, tells the neighbours with
+/// `OutputSignal` (`Level.updateNeighbourForOutputSignal`, as vanilla's
+/// container does when its contents change).
+fn publish_tank_analog(host: &mut dyn ServerHost, pos: [i32; 3], tank: &Tank) {
+    let value = tank_comparator(tank);
+    let dimension = host.dimension().to_owned();
+    let changed = {
+        let mut guard = core();
+        let state = guard.get_or_insert_with(Core::default);
+        state.tank_analog.insert((dimension, pos), value) != Some(value)
+    };
+    if !changed {
+        return;
+    }
+    let Some(level) = host.level(host.dimension()) else {
+        return;
+    };
+    let Some(state) = level.block_state(&*host, pos) else {
+        return;
+    };
+    let _ = level.update_neighbors(host, pos, state, NeighbourUpdate::OutputSignal);
+}
+
+/// Push up to 100 mB of the frequency's fluid into every adjacent fluid
+/// handler (upstream `ejectLiquid`: per direction, drain 100 mB from the
+/// shared storage, fill the neighbour and keep what it filled). Answers
+/// whether any fluid left.
+fn eject_to_neighbours(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    frequency: Frequency,
+) -> bool {
+    let mut moved = false;
+    for direction in mod_api::Direction::ALL {
+        let [dx, dy, dz] = direction.normal();
+        let target = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+        let Some(fluid) = core()
+            .as_ref()
+            .and_then(|state| state.tanks.tank(frequency).fluid)
+        else {
+            return moved;
+        };
+        let Some(key) = host.fluid_key(&fluid) else {
+            continue;
+        };
+        let resource = FluidResource::of(&FluidStack::new(key, 1));
+        let accepted = host
+            .transaction(|host, tx| {
+                let side = Some(direction.opposite());
+                let Some(tanks) = level.capability(host, &FLUIDS, target, side) else {
+                    return Ok::<u32, ()>(0);
+                };
+                let room = tanks
+                    .capacity(host, 0, &resource)
+                    .saturating_sub(tanks.amount(host, 0));
+                let room = i32::try_from(room).unwrap_or(i32::MAX);
+                let want = {
+                    let guard = core();
+                    let tank = guard
+                        .as_ref()
+                        .map_or(Tank::EMPTY, |s| s.tanks.tank(frequency));
+                    eject_amount(&tank, room)
+                };
+                Ok(tanks.insert(host, tx, 0, &resource, u32::try_from(want).unwrap_or(0)))
+            })
+            .unwrap_or(0);
+        if accepted > 0 {
+            let mut guard = core();
+            if let Some(state) = guard.as_mut() {
+                let mut tank = state.tanks.tank(frequency);
+                tank.take(i32::try_from(accepted).unwrap_or(i32::MAX));
+                state.tanks.set(frequency, tank);
+                state.tanks_dirty = true;
+            }
+            moved = true;
+        }
+    }
+    moved
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,6 +2356,24 @@ fn queue_frequency(host: &mut dyn ServerHost, pos: [i32; 3], frequency: Frequenc
 // Clicks: the dye band, and the bucket
 // ---------------------------------------------------------------------------
 
+/// Keep the chest's custom name on its frequency: the menu title is the
+/// container's name (`BaseContainerBlockEntity.getName`), so the vanilla
+/// `generic_9x3` menu opens titled with the three colours and every
+/// slot/hopper/comparator path stays vanilla. The default frequency keeps the
+/// block's own name (no custom name).
+fn sync_menu_name(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
+    let Some(entity) = our_entity(&*host, level, pos, BLOCK) else {
+        return;
+    };
+    let Some(nbt) = entity.data(&*host) else {
+        return;
+    };
+    let wanted = menu_name(read_frequency(&nbt));
+    if entity.name(&*host).as_deref() != wanted.as_deref() {
+        let _ = entity.set_name(host, wanted.as_deref());
+    }
+}
+
 /// A right click with a dye sets the chest's next colour band and consumes one dye; a right click
 /// with a bucket belongs to the tank. Both claim the click, so no menu opens and no fluid is poured
 /// into the world. The bucket's exchange is not done here: the bucket's own use (`fill_bucket`)
@@ -1984,13 +2384,7 @@ pub fn right_click(host: HostSide<'_>, event: &mut mod_api::RightClickBlockEvent
     }
     let click = event.click;
     let pos = click.pos;
-    let Some(held) = click.stack.cloned() else {
-        return Flow::Continue;
-    };
     let HostSide::Server(server) = host else {
-        return Flow::Continue;
-    };
-    let Some(player) = server.player(click.player) else {
         return Flow::Continue;
     };
     let Some(level) = server.level(server.dimension()) else {
@@ -1999,6 +2393,23 @@ pub fn right_click(host: HostSide<'_>, event: &mut mod_api::RightClickBlockEvent
     let here = level
         .block_state(&*server, pos)
         .and_then(|state| block_kind(&*server, state));
+    // Before the menu opens: its title is read from the container's name.
+    if here == Some(Kind::Chest) {
+        sync_menu_name(server, level, pos);
+    }
+    let Some(player) = server.player(click.player) else {
+        return Flow::Continue;
+    };
+    let Some(held) = click.stack.cloned() else {
+        // The dial (upstream's sub-hit 4) toggles the tank's redstone invert;
+        // the pin has no sub-hit region, so a sneaking click with an empty
+        // hand stands in.
+        if here == Some(Kind::Tank) && dial_click(server, player, level, pos) {
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
+        return Flow::Continue;
+    };
     let claimed = match here {
         // The bucket's own use (`fill_bucket`) swaps it; this click only claims the tank so no
         // menu opens and nothing is poured. The personal item is the tank's
@@ -2030,17 +2441,23 @@ pub fn fill_bucket(host: &mut dyn ServerHost, event: &mut mod_api::FillBucketEve
     if event.cancelled {
         return Flow::Continue;
     }
-    let pos = event.pos;
     let Some(level) = host.level(host.dimension()) else {
         return Flow::Continue;
     };
-    let ours = level
-        .block_state(&*host, pos)
-        .and_then(|state| block_kind(&*host, state))
-        == Some(Kind::Tank);
-    if !ours {
+    // At 7ec3f5b the engine's bucket target for this mod block is the cell
+    // beside the clicked face (its `bucket_target` only stops at a liquid
+    // container the behaviours accept, which a mod cauldron-template block
+    // no longer is), so this hook hears the air above the tank instead of
+    // the tank it was aimed at; resolve the tank next to the heard cell.
+    let is_tank = |p: [i32; 3]| {
+        level
+            .block_state(&*host, p)
+            .and_then(|state| block_kind(&*host, state))
+            == Some(Kind::Tank)
+    };
+    let Some(pos) = resolve_tank_pos(event.pos, is_tank) else {
         return Flow::Continue;
-    }
+    };
     let fluid = bucket_fluid(&*host, event.stack);
     let empty = event.stack.item().id(&*host) == BUCKET_ITEM;
     let player = host.players().acting_player();
@@ -2061,6 +2478,29 @@ pub fn fill_bucket(host: &mut dyn ServerHost, event: &mut mod_api::FillBucketEve
     }
     // The tank owns the pour either way, so a full tank never empties the bucket beside the block.
     Flow::Cancel
+}
+
+/// The tank a bucket use belongs to: the heard cell itself when it is a
+/// tank, else a tank beside it (below first — a top-face click pours into
+/// the cell above the tank).
+fn resolve_tank_pos(pos: [i32; 3], mut is_tank: impl FnMut([i32; 3]) -> bool) -> Option<[i32; 3]> {
+    if is_tank(pos) {
+        return Some(pos);
+    }
+    for [dx, dy, dz] in [
+        [0, -1, 0],
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+        [0, 1, 0],
+    ] {
+        let neighbour = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+        if is_tank(neighbour) {
+            return Some(neighbour);
+        }
+    }
+    None
 }
 
 /// The fluid a filled bucket holds.
@@ -2087,8 +2527,8 @@ fn bucket_click(host: &dyn Host, held: &ItemStack) -> bool {
 }
 
 /// Put one bucket of `fluid` into the tank at `pos` and turn one held bucket into an empty one;
-/// whether it went in. At this pin the declared tank keeps no insert, so the caller's transaction
-/// rolls the swap back with the missing fluid; the recorded gap is in `notes.md`.
+/// whether it went in. At 7ec3f5b the declared tank keeps the insert (at the older pins it did
+/// not, and the caller's transaction rolled the swap back with the missing fluid).
 fn fill_tank(
     host: &mut dyn ServerHost,
     tx: &Transaction,
@@ -2329,6 +2769,39 @@ fn give_personal_item(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
         return false;
     };
     player.give_stack(host, stack).is_ok()
+}
+
+/// The dial: a sneaking click with an empty hand toggles the tank's redstone
+/// invert (upstream's sub-hit 4 button, `PressureState.invert`), saved on the
+/// entity under upstream's key and shown on the action bar. Whether it was
+/// the dial.
+fn dial_click(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> bool {
+    let sneaking = player.is_secondary_use_active(&*host).unwrap_or(false);
+    if !dial_action(true, sneaking) {
+        return false;
+    }
+    let Some(entity) = our_entity(&*host, level, pos, TANK) else {
+        return false;
+    };
+    let Some(data) = entity.data(&*host) else {
+        return false;
+    };
+    let invert = !be_invert(&data);
+    let mut tag = Compound::new();
+    set_be_invert(&mut tag, invert);
+    if entity.merge_data(host, tag).is_err() {
+        return false;
+    }
+    // A raw block-entity write sends nothing: re-send the block and its update
+    // tag so the client copy (and the dial's drawn swing) follows at once.
+    host.block_entity_sync(pos);
+    let _ = player.action_bar(host, Text::literal(dial_label(invert)));
+    true
 }
 
 /// A dye click on a chest: commit what it held to the old frequency, take the new one, set the next
@@ -2653,12 +3126,21 @@ fn readout(host: &mut dyn ServerHost, pos: [i32; 3]) -> String {
                 .as_ref()
                 .map_or(Tank::EMPTY, |state| state.tanks.tank(frequency))
         };
+        let signal = level.best_neighbor_signal(&*host, pos).unwrap_or(0);
+        let invert = be_invert(&data);
         return format!(
-            "Ender Tank: {} ({} {} mB, {} mB in the store)",
+            "Ender Tank: {} ({} {} mB, {} mB in the store, signal {}, pressure {}, dial {})",
             frequency.label(),
             tank.fluid.as_deref().unwrap_or("empty"),
             tank.amount,
-            stored.amount
+            stored.amount,
+            signal,
+            if tank_pressure(signal, invert) {
+                "on"
+            } else {
+                "off"
+            },
+            if invert { "inverted" } else { "normal" }
         );
     }
     let items = read_slots(&*host, entity);
@@ -2685,6 +3167,20 @@ mod tests {
         nbt.insert("count".into(), Tag::Int(count));
         nbt.insert("id".into(), Tag::String(id.into()));
         nbt
+    }
+
+    #[test]
+    fn the_client_tag_carries_the_frequency_the_renderer_draws() {
+        let frequency = Frequency::new(Colour::Blue, Colour::White, Colour::Red).with_owner(7);
+        let tag = frequency_tag(frequency);
+        match tag.get(&"frequency".into()) {
+            Some(Tag::String(text)) => assert_eq!(
+                text.to_string_lossy(),
+                "blue,white,red@00000000000000000000000000000007"
+            ),
+            _ => panic!("the client tag has no frequency string"),
+        }
+        assert_eq!(read_frequency(&tag), frequency, "the client reads it back");
     }
 
     fn stored(id: &str, count: u32) -> StoredItem {
@@ -2854,6 +3350,18 @@ mod tests {
             assert_eq!(be_band(&nbt), band.next());
         }
         assert_eq!(Band::Right.next(), Band::Left);
+    }
+
+    #[test]
+    fn a_bucket_heard_beside_the_tank_resolves_to_the_tank() {
+        // At 7ec3f5b the engine's bucket target for this mod block is the cell
+        // beside the clicked face, so `fill_bucket` hears the air above the
+        // tank (18,65,0), not the tank (18,64,0) it was aimed at.
+        let is_tank = |p: [i32; 3]| p == [18, 64, 0];
+        assert_eq!(resolve_tank_pos([18, 64, 0], is_tank), Some([18, 64, 0]));
+        assert_eq!(resolve_tank_pos([18, 65, 0], is_tank), Some([18, 64, 0]));
+        assert_eq!(resolve_tank_pos([19, 64, 0], is_tank), Some([18, 64, 0]));
+        assert_eq!(resolve_tank_pos([30, 64, 0], is_tank), None);
     }
 
     #[test]

@@ -1,12 +1,12 @@
 id = "enderstorage"
 name = "EnderStorage"
-version = "0.2.10"
+version = "0.2.21"
 description = """A port of EnderStorage for Horizon: ender chests and ender tanks linked by a three-colour
 frequency (left / middle / right wool colours, 4096 combinations). Every chest with the same frequency
 shows the same slots (27 by default; `item_storage_size` in `config/enderstorage.cfg` selects 9, 27 or
 54 at startup) in any dimension, and every tank with the same frequency shares one 16-bucket
 tank; a dye on a chest or /enderstorage freq re-colours it, a bucket fills or drains the tank, and the
-chest or tank item carries its frequency when it is broken or placed. One world-global store per
+chest or tank item carries its frequency when it is broken, placed or pick-blocked. One world-global store per
 frequency is persisted in <world>/enderstorage/frequencies.dat and tanks.dat. Using a pouch in hand
 opens the same slots for its frequency, clicks in that menu deposit and withdraw from the shared
 store, and sneak-using a pouch on a chest binds the pouch to that chest's frequency. The configured personal item (`personalItem` in
@@ -15,8 +15,13 @@ chest or tank makes its frequency personal to that player (one item is consumed)
 store from the public store on the same colours; sneak-clicking with the personal item detaches it
 again and returns one. With `anarchyMode=true` in the same config file, a broken chest or tank
 drops its item colours-only plus the personal item, and a pouch bound to another player's chest takes the
-public frequency. The three dye pads, grid crafting that carries colours, the lid animation and the
-custom renderers are not ported yet."""
+public frequency. The chest draws its frequency's three wool bands itself (a render Part, the lid
+stripes turned by the open state), and the tank draws its three wool rings and its fluid level
+from its tank; the tank also reacts to redstone: while it is powered it ejects up to 100 mB a tick
+into neighbouring fluid handlers, a sneaking empty-hand click on it (the dial) inverts that (the
+drawn dial swings a quarter turn while inverted), and a comparator beside it reads its fill level
+as a redstone signal.
+The three dye pads and grid crafting that carries colours are not ported yet."""
 authors = ["covers1624", "ChickenBones", "Christopher R. Thompson (Ecu)", "AdLf0208"]
 # The original's licence: MIT (TheCBProject/EnderStorage); its text and copyright
 # notice travel inside the package as LICENSE / LICENSE-NOTICE.md.
@@ -34,5 +39,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
