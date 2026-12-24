@@ -20,18 +20,23 @@
 //! | `block_entity_container` (16/17) | `Registrar::block_container` in [`Mod::register`] |
 //! | `block_entity_fluids` (54) | `Registrar::block_fluids` in [`Mod::register`] |
 //! | `block_entity_tick` (17) | `BlockEntityPart::block_entity_tick` on both Parts |
+//! | custom chest renderer (`block_entity_submit`, NeoForge `EntityRenderersEvent.RegisterRenderers`) | `BlockEntityPart::block_entity_submit` on `support::ChestEntity` (the chest model, the frequency's wool bands, the lid turned by the `open` state) |
+//! | `block_entity_update_tag` (the client's copy of a block entity) | `BlockEntityPart::block_entity_update_tag` on `support::ChestEntity` (the frequency the renderer draws) |
 //! | `right_click_block` (21) | [`Mod::right_click_block`] |
 //! | `bucket_empty` (179) | [`Mod::fill_bucket`] |
 //! | `place_block` (14) | `ItemPart::on_block_placed_by` on `support::Placed` |
 //! | `destroy_block` (14) | [`Mod::break_block`] |
 //! | `loot_drops` (75) | [`Mod::loot_drops`] |
+//! | pick-block (`getCloneItemStack`) | `BlockPart::clone_item_stack` on `support::Chest`/`support::TankPart` |
 //! | `explosion_detonate` (22) | [`Mod::explosion_detonate`] |
 //! | `world_lifecycle` (v1) | [`Mod::world_lifecycle`] |
 //! | `server_tick` (4) | [`Mod::server_tick`] |
 //! | `server_stopping` (v1) | [`Mod::server_stopping`] |
+//! | `world_saved` (306) | [`Mod::world_saved`] |
 //! | `register_commands` (8) | [`Mod::register_commands`] |
 //! | `perform_command` (8) | [`Mod::run_mod_command`] |
 //! | config file (gap 9, anarchyMode + personalItem + item_storage_size) | `register_configs` + `config_loading`/`config_reloading` → `support::register_config` / `support::config_loaded`; the size is read from disk at `register` (the container declaration cannot wait for `config_loading`) |
+//! | `mod_container_viewers` (the opener count) | [`Mod::mod_container_viewers`] → `support::container_viewers` (the chest's `open` state, which swings its lid) |
 pub mod runtime;
 pub mod support;
 
@@ -133,6 +138,11 @@ impl Hooks for Mod {
         support::server_stopping(host, _event);
     }
 
+    /// The world finished a save: flush the store beside it.
+    fn world_saved(&self, host: &mut dyn ServerHost, event: &mut mod_api::WorldSavedEvent) {
+        support::world_saved(host, event);
+    }
+
     /// A click in a menu a mod opened: execute it in this mod's pouch menu
     /// (the pin's menus move nothing themselves).
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClickedEvent) {
@@ -142,6 +152,16 @@ impl Hooks for Mod {
     /// A pouch menu closed: forget its window.
     fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
         support::on_menu_closed(host, event);
+    }
+
+    /// The number of players with a chest's container open changed: the chest
+    /// shows itself open (its lid swings) while any has it, like a barrel.
+    fn mod_container_viewers(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::ModContainerViewersEvent<'_>,
+    ) {
+        support::container_viewers(host, event);
     }
 
     /// Declare `config/enderstorage.cfg` (upstream's `./config/EnderStorage.cfg`):

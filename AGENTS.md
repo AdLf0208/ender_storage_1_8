@@ -1,11 +1,12 @@
 # Working on EnderStorage (native Horizon mod, SDK format)
 
+Placement superseded by root AGENTS.md GH-primary ruling 2026-12-15: hosted pipeline first; local/remote fallback only per exact leg — placement lines below do not apply.
 > **Build slots (v2):** every build/test/lint step goes through the campaign runner
 > (`ports/tools/build-slot.sh` from the campaign root). It **blocks in the kernel** until a slot
 > is free — a freed slot is taken in ~0.07 s — so **never poll**: no `while ! slot; sleep` loop, no
 > background build, never `--target-dir`. Read `../_shared/build-slots-usage.md` before running
 > anything; observe with `status` / `watch` / `events` / `stats`. The runner does **not** cd into
-> `--port`, so pass `-- bash -c 'cd ports/enderstorage && …'`, and use `BUILD_LOCAL=1` (the far box
+> `--port`, so pass `-- bash -c 'cd ports/enderstorage && …'`, and placement superseded (see above) (the far box
 > has no copy of this port). The runner's step names speak the retired `.hnmod` tool; for this
 > package they only set the thread count.
 
