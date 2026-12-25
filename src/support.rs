@@ -30,20 +30,20 @@ use mod_api::{
     HasAnalogOutputEvent, Host, HostSide, HostTransaction, Identifier, InstanceDirectory,
     InteractionResult, ItemKey, ItemPlace, ItemResource, ItemStack, LevelHost, LevelRef,
     MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking, ModContainer,
-    ModFluidTanks, NeighbourUpdate, PlayerRef, RegisterConfigsEvent, Registrar,
-    RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag,
-    Text, Transaction, WorldLifecycleEvent, WorldPhase,
+    ModFluidTanks, NeighbourUpdate, PlayerRef, PrepareItemCraftResultEvent, RegisterConfigsEvent,
+    Registrar, RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent,
+    ServerTickPhase, Tag, Text, Transaction, WorldLifecycleEvent, WorldPhase,
 };
 
 use crate::runtime::{
-    BUCKET, Band, Colour, DEFAULT_PERSONAL_ITEM, Frequency, PouchMove, SLOTS, Slot, StackShape,
-    Store, TANK_CAPACITY, Tank, TankStore, anarchy_mode, band_box, broken_drop_frequency,
-    bucket_swap, chest_render, commit, commit_tank, dial_action, dial_arm_box, dial_base_box,
-    dial_degrees, dial_label, eject_amount, gather_amounts, lid_x_rot, may_read, menu_name,
-    menu_rows, outside_throw_amount, personal_action, personal_item, pick_block_frequency,
-    pouch_bind_frequency, pouch_click, pouch_menu_title, storage_size, switch, switch_tank, sync,
-    sync_tank, tank_band_box, tank_comparator, tank_fluid_box, tank_pressure, tank_render,
-    tank_write,
+    BUCKET, Band, Colour, CraftCell, DEFAULT_PERSONAL_ITEM, Frequency, PouchMove, SLOTS, Slot,
+    StackShape, Store, TANK_CAPACITY, Tank, TankStore, anarchy_mode, band_box,
+    broken_drop_frequency, bucket_swap, chest_render, commit, commit_tank, dial_action,
+    dial_arm_box, dial_base_box, dial_degrees, dial_label, eject_amount, gather_amounts, lid_x_rot,
+    may_read, menu_name, menu_rows, outside_throw_amount, personal_action, personal_item,
+    pick_block_frequency, pouch_bind_frequency, pouch_click, pouch_menu_title, recolour_craft,
+    storage_size, switch, switch_tank, sync, sync_tank, tank_band_box, tank_comparator,
+    tank_fluid_box, tank_pressure, tank_render, tank_write,
 };
 
 /// The chest block and its item; the tank block and its item (each pair shares one id).
@@ -1013,6 +1013,56 @@ fn tanks() -> ModFluidTanks {
 /// loads.
 pub fn declare_component(types: &mut Vec<String>) {
     types.push(COMPONENT.to_owned());
+}
+
+/// The jar's `recolour_ender_chest.json` / `recolour_ender_tank.json` /
+/// `recolour_ender_pouch.json` (`enderstorage:recolour_recipe`) through ee172b7's
+/// `prepare_item_craft_result` hook. `inputs` is the crafting grid in row order
+/// and `result` starts as the recipe output (or `None` when no recipe matched).
+/// Their JSON files are not carried: a code mod's unregistered recipe serializer
+/// is a load error, so the hook supplies the same result from the grid.
+pub fn prepare_craft_result(
+    host: &mut dyn ServerHost,
+    event: &mut PrepareItemCraftResultEvent<'_>,
+) {
+    let cells: Vec<CraftCell> = event
+        .inputs
+        .iter()
+        .map(|slot| {
+            let Some(stack) = slot else {
+                return CraftCell::Empty;
+            };
+            let id = stack.item().id(&*host);
+            if id == ITEM || id == TANK_ITEM || id == POUCH {
+                CraftCell::Ender(stack_frequency(stack).unwrap_or(Frequency::DEFAULT))
+            } else if let Some(colour) = Colour::from_dye(&id) {
+                CraftCell::Dye(colour)
+            } else {
+                CraftCell::Other
+            }
+        })
+        .collect();
+    let Some(frequency) = recolour_craft(&cells) else {
+        return;
+    };
+    let Some(id) = event.inputs.iter().flatten().find_map(|stack| {
+        let id = stack.item().id(&*host);
+        (id == ITEM || id == TANK_ITEM || id == POUCH).then_some(id)
+    }) else {
+        return;
+    };
+    let Some(key) = Identifier::parse(&id)
+        .ok()
+        .and_then(|id| host.item_key(&id))
+    else {
+        return;
+    };
+    let Some(mut result) = ItemStack::new(key, 1) else {
+        return;
+    };
+    if write_stack_frequency(&mut result, frequency) {
+        *event.result = Some(result);
+    }
 }
 
 /// `/enderstorage freq|info`.

@@ -5812,3 +5812,117 @@ Skills: superpowers/using-superpowers,writing-plans,test-driven-development,syst
 ## Next slice
 
 Implement the carried colour-carrying grid recipe family that ee172b7 unblocked: the jar's `recolour_ender_chest.json` / `recolour_ender_tank.json` / `recolour_ender_pouch.json` (`enderstorage:recolour_recipe`, replacing one wool colour on a placed-frequency item) through the new `prepare_item_craft_result` hook, whose `PrepareItemCraftResultEvent` now carries `inputs: &[Option<ItemStack>]` and `result: &mut Option<ItemStack>` (gap line: grid crafting carrying the wool colours / `recolour_recipe`). It fits tier machines as a content+item-component recipe handler. The concrete in-game assertion: place coloured wool plus an ender chest item in the grid, read the result slot 200 with `ctl screen`/`craft_check.py`, take it and assert the crafted item's frequency component (via the existing info/placement readback) carries the new colour while the other two colours stay, with a wrong-pattern control reading an empty result and a `SELFTEST=craftrecolour` inversion returning `FAIL: (selftest: must fail) ...` + `EXIT:1`.
+
+## Colour-carrying grid crafting (0.2.26, 2026-12-25, pin `ee172b7`, game 26.4.1)
+
+**Outcome: done — the three carried recolour recipes are implemented and proved in game.**
+Version **0.2.26**, package **98,606 B**, SHA-256
+`e49b36ca5728fd5da047ef7747ec97c12d76d0c86f6382c1d6b6c4f4aedfa193`, built twice
+byte-identical. Class/tier: **content / machines** (content + item-component recipe handler
+per `horizon/docs/modpacks.md`); MIT, rank 0.
+
+**Gate first (all logs in `ports/_shared/evidence/enderstorage/recolour-ee172b7/`):**
+`gate1-licence.log` (`MIT status=ported -> dispatchable`, exit 0),
+`gate2-dispatch.log` (`OURS on main (status=ported): publish an Update, never an Add`, exit 0),
+`gate3-merge-state.log` (`main` heads 0.2.25 `dceadb36…`, 0 open enderstorage PRs, next version 0.2.26),
+`gate4-manifest-package.log` (pre-slice 0.2.25 at ee172b7 / 26.4.1, 95,061 B `dceadb36…`,
+jar's three `recolour_ender_*.json` files), `gate5-regate.log` (below).
+
+**Re-gate and deviation (exact symbol lines, `gate5-regate.log`):**
+
+- **Grid crafting carrying colours: UNBLOCKED at ee172b7.**
+  `hooks/prepare_item_craft_result.rs` and `PrepareItemCraftResultEvent { player, name, pos,
+  inputs: &[Option<ItemStack>], result: &mut Option<ItemStack> }`
+  (`generated/mod_api_generated.rs:23285-23293`), dispatched from
+  `game/network/lan_crafting.rs:368,426`. Upstream `ReColourRecipe.java` (public source analysis,
+  `ports/_shared/upstream/enderstorage/`, branch `1.21.1`) read for the exact rules: one ender
+  item above the bottom row (`chest.y == 0` refusal), dyes strictly above it, column relative
+  to the ender item choosing left/middle/right band, `EnumColour.mix` for same-column dyes
+  with the `merge == colour` refusal, every other occupied cell invalid, owner preserved.
+- **Deviation — the three `recolour_*.json` files are not packed.** Their
+  `enderstorage:recolour_recipe` serializer is unregistered and
+  `crafting/mod_kinds.rs:57` makes an unregistered serializer a fatal load error for a code
+  mod; the hook supplies the same result from the grid instead.
+- `blocked(dye-pad-subhit-region)` unchanged (`BlockHit` =
+  `{point, face, inside}` at `horizon-mod-vocab/src/block/types.rs:328-335`, 0 matches for
+  `sub_?hit|retrace|indexed_?voxel` over `api-source`).
+- `blocked(cauldron-whole-level-fill)` unchanged (`block/fluid_capability.rs:246`,
+  `register_cauldron_fluid_content.rs:26-27`).
+
+**Rust change:** `src/runtime.rs` gains `Colour::mix`, `CraftCell` and `recolour_craft`
+(+5 pure tests); `src/support.rs::prepare_craft_result` maps the row-order grid to `CraftCell`
+and writes the new `enderstorage:frequency` component onto a fresh 1-count result stack of
+the ender item in the grid; `src/lib.rs` implements `Hooks::prepare_item_craft_result`.
+`Colour::mix` follows the three carried 26.4.1 vanilla two-dye recipes for white and the
+closest RGB average otherwise (a documented approximation of CCL's `EnumColour.mix` for
+multi-dye columns).
+
+**TDD red first (hosted on `test/github-actions-enderstorage`):** run **51675289439**
+(`red-unit-compile.log`, `fmt EXIT:0`, `error[E0432]: unresolved import CraftCell`,
+`error[E0599]: no method named mix found for enum runtime::Colour`,
+`E2E_SKIPPED ladder=failure`); earlier fmt red runs 51672232404 and 51673867928. Subsequent
+green-cycle failures were diagnosed from mirrored logs: three new unit-test expectations
+(white mixing, top-row refusal, two-dye column placement), the harness counting the crafted
+result as a leftover ender input, and right-click `place()` failing on the max-stack-1 pouch
+(fixed by `place_single`, a plain left-click for single inputs).
+
+**Hosted green proof:** run **51690104286** (default + generic `SELFTEST=1`) and
+**51694168838** (named inversion `SELFTEST=craftrecolour`), both `backend=github`,
+`runner_label=ubuntu-24.04`: ladder green (fmt `EXIT:0`, unit **97 passed** / 0 failed,
+clippy `EXIT:0` 0 warnings), package x2 `BUILD_CMP=identical`
+`e49b36ca…` (`CHECK_EXIT=0`, `FITS_EXIT=0`), default e2e `PASS` + `EXIT:0`, generic
+inversion `FAIL: (selftest, must fail) expected an empty container at 4,64,0; got
+[{"count":5,"item":"minecraft:diamond"}]` + `EXIT:1`, named inversion
+`FAIL: (selftest: must fail) the crafting table read {"components":
+"{\"enderstorage:frequency\":\"red,blue,white\"}", "count": 1, "item":
+"enderstorage:ender_chest", "slot": 200} for the carried recolour recipe of ender_chest`
+and `FAIL: (selftest: must fail) the crafted ender_chest carried red,blue,white` + `EXIT:1`;
+`SHOT_GATE=PASS frames=63` on both runs.
+
+**Quoted from `e2e-human.log` (run 51690104286):**
+
+```
+  recolour control (ender_chest, blue dye beside the chest instead of above it): null
+  recolour recipe (ender_chest, red,white,white + minecraft:blue_dye): {"components": "{\"enderstorage:frequency\":\"red,blue,white\"}", "count": 1, "item": "enderstorage:ender_chest", "slot": 200}
+  info(4,100,12): Ender Chest: red / blue / white (0 slots used, 0 in the store)
+  recolour control (ender_tank, green dye beside the tank instead of above it): null
+  recolour recipe (ender_tank, orange,white,white + minecraft:green_dye): {"components": "{\"enderstorage:frequency\":\"green,white,white\"}", "count": 1, "item": "enderstorage:ender_tank", "slot": 200}
+  info(4,100,12): Ender Tank: green / white / white (empty 0 mB, 0 mB in the store, signal 0, pressure off, dial normal)
+  recolour control (ender_pouch, red dye below the pouch instead of above it): null
+  recolour recipe (ender_pouch, white,white,blue + minecraft:red_dye): {"components": "{\"enderstorage:frequency\":\"white,white,red\"}", "count": 1, "item": "enderstorage:ender_pouch", "slot": 200}
+recolour craft PASS: recolour_ender_chest, recolour_ender_tank and recolour_ender_pouch each replaced the dye column's colour band in a real crafting table, consumed the input and dyes, and kept the other two colours, with a wrong-pattern control each
+```
+
+| family at ee172b7 | result |
+|---|---|
+| `recolour_ender_chest.json` (blue dye above middle) | tested (`red,blue,white`, `Ender Chest: red / blue / white`) |
+| `recolour_ender_tank.json` (green dye above left) | tested (`green,white,white`, `Ender Tank: green / white / white`) |
+| `recolour_ender_pouch.json` (red dye above right) | tested (`white,white,red` component in crafted pouch) |
+| wrong-pattern control for each | tested (dye beside/below → slot 200 `null`) |
+| consumption and fail-capable inversion | tested (1 crafted item, 0 dyes, empty grid; `SELFTEST=1` and `SELFTEST=craftrecolour` → `EXIT:1`) |
+| multi-dye same-column mixing in game | `not ported` (unit-tested in `runtime.rs`; only single-dye bands asserted in game) |
+| dye pads | `blocked(dye-pad-subhit-region)` |
+| cauldron eject | `blocked(cauldron-whole-level-fill)` |
+| pouch quick-craft drag (mode 5) | `blocked(ctl-quick-craft-drag)` |
+
+`verify-sdk-package.py enderstorage` **1/1**; `check-e2e-logs.py enderstorage --strict --shots`
+**69/69 ok**. `ports/_shared/evidence/enderstorage/recolour-ee172b7/` carries the gate and
+red logs; `shots-51690104286/` and `shots-51694168838/` carry the sha256 manifests and verdicts.
+
+Visual: screenshots read-open 10 frame(s), sha256 e58f950a4e2e435350c0bc78d08b7addfc054fa34bc552ee5d84bf4b34cdba47, 3a8460e213c160cf65f68ab84d0bc92d191afc59cf6db3f8169d5a2a382bf0fb, d51732dc000ddabaa863bd3e24610fd4a73c0c929421cf2ac7e9f6de1a82fde0, fb0dc15f14affc4e10dc5a1218c932ec926c2cd7d72b9a50d189e115b82591c1, e52117c26f8d496515653044cdfe6b73bb3e7ff3cec1e4eb3b9df3466727328f, 5cd269fd80a352dd9a786e36acc3dc0790e277ca70faf6c3d5f282d368903a99, d42b8094581d121732cde74eb65792593f3703f96e37fe750a363d52d02879f8, 8a0f8a4f483b6c6b528fb14c71118c4a2a3b75be30219c0e15cf933b5d24f62d, 142c92b0a7063f18224eb66ce89ab9fd99ed60b368e3bedb0797d5e734e3a641, a1b7a142c994f6106b0068a189813b4c61eb75e0672b8fb4705f2a31a2827f3e, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04); single backend: no other backend tried
+
+CF: PENDING_PUBLISH
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Re-gate the three remaining blocked families at the next pin (`blocked(dye-pad-subhit-region)`,
+`blocked(cauldron-whole-level-fill)`, `blocked(ctl-quick-craft-drag)`). If none is unblocked,
+the next workable gap is multi-dye same-column mixing through `prepare_item_craft_result`:
+place red and yellow dye in the two cells above a blue,white,white ender chest, assert the
+crafted result in slot 200 carries `orange,white,white` in its `enderstorage:frequency`
+component, with two identical dyes in one column reading an empty result and
+`SELFTEST=craftrecolourmix` returning `FAIL: (selftest: must fail) ...` + `EXIT:1`.

@@ -3,9 +3,11 @@
 
 Called by tools/e2e.sh as
 ``craft_check.py SOCK CTL SELFTEST SHOT_DIR RECIPE`` with RECIPE one of
-``ender_chest``, ``ender_tank`` or ``ender_pouch`` -- the port's own carried
+``ender_chest``, ``ender_tank``, ``ender_pouch`` or ``recolour`` -- the port's own carried
 ``data/enderstorage/recipe/<RECIPE>.json`` files (the jar's
-``enderstorage:create_recipe`` carried as vanilla ``minecraft:crafting_shaped``):
+``enderstorage:create_recipe`` carried as vanilla ``minecraft:crafting_shaped``), plus the
+jar's ``recolour_ender_*.json`` (`enderstorage:recolour_recipe`) behaviour through
+ee172b7's ``prepare_item_craft_result`` hook:
 
     ender_chest  BWB    B = blaze rod x4     W = #minecraft:wool (white wool)
                  OCO    O = obsidian x2     C = chest
@@ -36,6 +38,11 @@ Asserts, and each can fail:
    flips that recipe's result assertion, so the inverted hosted leg must exit 1;
    ``craftpouch`` also flips assertion 4, so the one run proves both pouch
    assertions are fail-capable.
+   For ``recolour``: the three carried recolour families (chest, tank, pouch),
+   each with a wrong-pattern control (dye beside/below instead of above),
+   asserting the crafted item's ``enderstorage:frequency`` component carries
+   the new colour while the other two stay; ``SELFTEST=craftrecolour`` inverts
+   the result and component assertions.
 
 Frames: one screenshot of the crafting table menu with the result in it and
 one of the wrong pattern's empty result (plus the pouch menu for the pouch),
@@ -145,12 +152,221 @@ RECIPES = {
     },
 }
 
+# The jar's `recolour_ender_*.json` (`enderstorage:recolour_recipe`) behaviour,
+# implemented through ee172b7's `prepare_item_craft_result` hook. One
+# frequency-carrying ender item in the middle cell and dyes strictly above it
+# (left / middle / right column = left / middle / right colour band); the
+# crafted item carries the new frequency in its `enderstorage:frequency`
+# component.
+RECOLOUR = [
+    {
+        "id": "enderstorage:ender_chest",
+        "start": "red,white,white",
+        "dyes": [("minecraft:blue_dye", GRID["tm"])],
+        "want": "red,blue,white",
+        "wrong": [("minecraft:blue_dye", GRID["ml"])],
+        "wrong_label": "blue dye beside the chest instead of above it",
+    },
+    {
+        "id": "enderstorage:ender_tank",
+        "start": "orange,white,white",
+        "dyes": [("minecraft:green_dye", GRID["tl"])],
+        "want": "green,white,white",
+        "wrong": [("minecraft:green_dye", GRID["mr"])],
+        "wrong_label": "green dye beside the tank instead of above it",
+    },
+    {
+        "id": "enderstorage:ender_pouch",
+        "start": "white,white,blue",
+        "dyes": [("minecraft:red_dye", GRID["tr"])],
+        "want": "white,white,red",
+        "wrong": [("minecraft:red_dye", GRID["bm"])],
+        "wrong_label": "red dye below the pouch instead of above it",
+    },
+]
+ENDER_IDS = {case["id"] for case in RECOLOUR}
+
+
+def main_recolour(sock, ctl_bin, selftest, shot_dir, failures, run, only=None):
+    """Craft a carried recolour family and assert its frequency component."""
+    invert = selftest == "craftrecolour"
+    x, y, z = TABLE
+
+    def wait(ticks=4):
+        run("wait", str(ticks))
+
+    def slots():
+        screen = run("screen")
+        if "slots" not in screen:
+            raise SystemExit(f"no menu is open: {screen}")
+        return screen["slots"]
+
+    def inventory():
+        return run("inventory")
+
+    def find(item):
+        for slot in slots():
+            if slot.get("item") == item:
+                return slot["slot"]
+        raise SystemExit(f"missing {item} in the inventory: "
+                         f"{json.dumps([s for s in slots() if s.get('item')])}")
+
+    def place_single(item, target):
+        # Every recolour input is given as a single item (including the
+        # max-stack-1 pouch), so a plain left-click moves the whole stack.
+        slot = find(item)
+        run("click-slot", str(slot))
+        wait(1)
+        run("click-slot", str(target))
+        wait(1)
+
+    def result_slot():
+        stack = [s for s in slots() if s["slot"] == RESULT]
+        return stack[0] if stack and stack[0].get("item") else None
+
+    def grid_contents():
+        return [s for s in slots() if 100 <= s["slot"] <= 108 and s.get("item")]
+
+    def setup(case, dyes):
+        """A fresh table, one frequency-carrying ender item and the dye(s), menu open."""
+        try:
+            run("close")
+        except SystemExit:
+            pass
+        wait(2)
+        run("command", f"execute in minecraft:the_end run fill {' '.join(map(str, PLATFORM))} minecraft:stone")
+        run("command", f"execute in minecraft:the_end run setblock {x} {y} {z} minecraft:air")
+        run("command", f"execute in minecraft:the_end run setblock {x} {y} {z} minecraft:crafting_table")
+        run("command", f"execute in minecraft:the_end run tp @s {x - 1.5} {y} {z + 0.5}")
+        wait(4)
+        run("command", "gamemode creative @s")
+        run("command", "clear @s")
+        run("give", case["id"], "1")
+        for item, _target in dyes:
+            run("give", item, "1")
+        wait(4)
+        run("select", case["id"])
+        wait(3)
+        run("chat", "/enderstorage freq held " + case["start"].replace(",", " "))
+        wait(4)
+        inv = inventory()
+        held = [s for s in inv.get("hotbar", []) if s.get("item") == case["id"]]
+        if not held or case["start"] not in (held[0].get("components") or ""):
+            raise SystemExit(f"the input {case['id']} did not take {case['start']}: {json.dumps(held)}")
+        try:
+            run("look-at-block", str(x), str(y), str(z))
+        except SystemExit:
+            pass
+        opened = run("interact", str(x), str(y), str(z))
+        wait(5)
+        screen = run("screen")
+        if "slots" not in screen:
+            raise SystemExit(f"the crafting table did not open: interact {opened}, screen {screen}")
+        place_single(case["id"], GRID["mm"])
+        for item, target in dyes:
+            place_single(item, target)
+        print(f"  recolour grid ({name}): {json.dumps(grid_contents())}")
+
+    for case in RECOLOUR:
+        if only and case["id"].split(":")[1] != only:
+            continue
+        name = case["id"].split(":")[1]
+        # 1. Wrong pattern: the same dye(s) beside/below the ender item, never above it.
+        setup(case, case["wrong"])
+        wrong = result_slot()
+        print(f"  recolour control ({name}, {case['wrong_label']}): {json.dumps(wrong)}")
+        run("screenshot", f"{shot_dir}/craft-recolour-{name}-wrong-pattern.png")
+        if wrong is not None:
+            failures.append(f"the wrong recolour pattern crafted {json.dumps(wrong)} for {name}")
+
+        # 2. Exact pattern: dyes above the ender item replace that band.
+        setup(case, case["dyes"])
+        got = result_slot()
+        print(f"  recolour recipe ({name}, {case['start']} + "
+              f"{','.join(item for item, _ in case['dyes'])}): {json.dumps(got)}")
+        run("screenshot", f"{shot_dir}/craft-recolour-{name}-result.png")
+        if invert:
+            if got is not None:
+                failures.append(f"(selftest: must fail) the crafting table read {json.dumps(got)} "
+                                f"for the carried recolour recipe of {name}")
+        elif not got or got.get("item") != case["id"] or got.get("count") != 1:
+            print(f"    grid: {json.dumps(grid_contents())}", file=sys.stderr)
+            failures.append(f"the carried recolour recipe of {name} read {json.dumps(got)}, "
+                            f"expected 1 {case['id']}")
+
+        # 3. Take the result and assert the crafted item's frequency component.
+        if not failures or invert:
+            run("click-slot", str(RESULT))
+            wait(3)
+            run("click-slot", "0")
+            wait(4)
+            inv = inventory()
+            counts = inv.get("counts", {})
+            # The crafted result has the same id as the input ender item, so
+            # exactly one of that id must remain (the crafted item), and every
+            # dye must be consumed.
+            left = {"ender input (expect 1 = the crafted item)": counts.get(case["id"], 0)}
+            for item, _target in case["dyes"]:
+                left[item] = counts.get(item, 0)
+            grid_left = grid_contents()
+            crafted = [s for s in inv.get("hotbar", [])
+                       if s.get("item") == case["id"] and case["want"] in (s.get("components") or "")]
+            print(f"  recolour inventory ({name}): crafted components "
+                  f"{json.dumps([s.get('components') for s in crafted])}; "
+                  f"ingredients left: {json.dumps(left)}; grid after taking: {json.dumps(grid_left)}")
+            run("screenshot", f"{shot_dir}/craft-recolour-{name}-inventory.png")
+            if invert:
+                if crafted:
+                    failures.append(f"(selftest: must fail) the crafted {name} carried {case['want']}")
+            else:
+                if len(crafted) != 1:
+                    failures.append(f"the crafted {name} did not carry {case['want']}: "
+                                    f"{json.dumps([s for s in inventory().get('hotbar', []) if s.get('item') == case['id']])}")
+                if counts.get(case["id"], 0) != 1 or any(
+                    counts.get(item, 0) != 0 for item, _ in case["dyes"]
+                ):
+                    failures.append(f"the recolour recipe of {name} did not consume every ingredient: {json.dumps(left)}")
+                if grid_left:
+                    failures.append(f"the grid still holds {json.dumps(grid_left)} after the recolour craft")
+
+        try:
+            run("close")
+        except SystemExit:
+            pass
+        wait(2)
+        run("command", f"execute in minecraft:the_end run setblock {x} {y} {z} minecraft:air")
+        run("command", f"execute in minecraft:the_end run tp @s {x - 1.5} {y} {z + 0.5}")
+        wait(2)
+    if not failures:
+        print("recolour craft PASS: recolour_ender_chest, recolour_ender_tank and recolour_ender_pouch "
+              "each replaced the dye column's colour band in a real crafting table, consumed the "
+              "input and dyes, and kept the other two colours, with a wrong-pattern control each")
+
 
 def main():
     sock, ctl_bin, selftest, shot_dir, name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+    failures = []
+
+    def run(*args):
+        out = subprocess.run([ctl_bin, "--socket", sock, *args], text=True, capture_output=True)
+        if out.returncode != 0:
+            raise SystemExit(f"ctl {' '.join(args)} exited {out.returncode}: {out.stdout}{out.stderr}")
+        try:
+            return json.loads(out.stdout)
+        except json.JSONDecodeError as error:
+            raise SystemExit(f"ctl {' '.join(args)}: not JSON ({error}): {out.stdout}{out.stderr}")
+
+    if name == "recolour":
+        only = sys.argv[6] if len(sys.argv) > 6 else None
+        main_recolour(sock, ctl_bin, selftest, shot_dir, failures, run, only)
+        if failures:
+            for failure in failures:
+                print(f"FAIL: {failure}", file=sys.stderr)
+            raise SystemExit(1)
+        return
+
     spec = RECIPES[name]
     want, invert = spec["result"], selftest == spec["invert"]
-    failures = []
 
     def run(*args):
         out = subprocess.run([ctl_bin, "--socket", sock, *args], text=True, capture_output=True)

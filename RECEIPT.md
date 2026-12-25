@@ -1,11 +1,11 @@
-# Package receipt — enderstorage 0.2.25
+# Package receipt — enderstorage 0.2.26
 
 | field | value |
 |---|---|
-| version | `0.2.25` |
+| version | `0.2.26` |
 | file | `enderstorage.hmod` |
-| bytes | 95,061 |
-| sha256 | `dceadb3612495f4648821fcb1e3d981618879ec8891df98e05234b284058b40a` |
+| bytes | 98,606 |
+| sha256 | `e49b36ca5728fd5da047ef7747ec97c12d76d0c86f6382c1d6b6c4f4aedfa193` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `ee172b7b26ebc080a62d0914363e5e3c4de68c84` |

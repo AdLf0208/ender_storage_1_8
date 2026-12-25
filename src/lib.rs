@@ -67,6 +67,16 @@ impl Hooks for Mod {
         support::declare_component(event.types);
     }
 
+    /// Colour-carrying grid crafting (the jar's `recolour_ender_*.json` recipes):
+    /// at ee172b7 the hook finally exposes the grid inputs in row order.
+    fn prepare_item_craft_result(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PrepareItemCraftResultEvent<'_>,
+    ) {
+        support::prepare_craft_result(host, event);
+    }
+
     /// `/enderstorage freq|info` (upstream's own command file is commented out in 1.21.1).
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         support::declare_commands(event.commands);

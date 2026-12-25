@@ -700,6 +700,46 @@ ctl command "clear @s" >/dev/null
 ctl command "execute in minecraft:the_end run tp @s 0.5 64 3.5" >/dev/null
 ctl wait 4
 
+echo "== the carried colour-carrying grid recipe re-colours an ender chest in a crafting table =="
+# The jar's recolour_ender_chest.json (`enderstorage:recolour_recipe`), implemented
+# through ee172b7's `prepare_item_craft_result` hook. A red,white,white chest in the
+# middle grid cell plus a blue dye directly above it must craft a red,blue,white chest;
+# a dye beside the chest instead of above it reads an empty result.
+python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" "$SELFTEST" "$SHOT_DIR" recolour ender_chest \
+    || fail "the carried recolour ender chest recipe's in-game craft check failed"
+ctl select enderstorage:ender_chest >/dev/null || fail "the re-coloured chest is not in the hotbar"
+ctl place 4 100 12 || fail "cannot place the re-coloured ender chest"
+ctl wait 6
+expect_info 4 100 12 "Ender Chest: red / blue / white"
+echo "  the crafted item placed a chest on the red / blue / white frequency"
+ctl command "execute in minecraft:the_end run setblock 4 100 12 minecraft:air" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s 0.5 64 3.5" >/dev/null
+ctl wait 4
+
+echo "== the colour-carrying grid recipe re-colours an ender tank =="
+# recolour_ender_tank.json: green dye above the left column changes only the left band.
+python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" "$SELFTEST" "$SHOT_DIR" recolour ender_tank \
+    || fail "the carried recolour ender tank recipe's in-game craft check failed"
+ctl select enderstorage:ender_tank >/dev/null || fail "the re-coloured tank is not in the hotbar"
+ctl place 4 100 12 || fail "cannot place the re-coloured ender tank"
+ctl wait 6
+expect_info 4 100 12 "Ender Tank: green / white / white"
+echo "  the crafted item placed a tank on the green / white / white frequency"
+ctl command "execute in minecraft:the_end run setblock 4 100 12 minecraft:air" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s 0.5 64 3.5" >/dev/null
+ctl wait 4
+
+echo "== the colour-carrying grid recipe re-colours an ender pouch =="
+# recolour_ender_pouch.json: red dye above the right column changes only the right band;
+# craft_check.py asserts the crafted pouch's `enderstorage:frequency` component directly.
+python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" "$SELFTEST" "$SHOT_DIR" recolour ender_pouch \
+    || fail "the carried recolour ender pouch recipe's in-game craft check failed"
+ctl command "clear @s" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s 0.5 64 3.5" >/dev/null
+ctl wait 4
+
 echo "== place A (default), B (default) and C (blue) =="
 ctl command "execute in minecraft:the_end run setblock 0 64 0 enderstorage:ender_chest"
 ctl command "execute in minecraft:the_end run setblock 4 64 0 enderstorage:ender_chest"

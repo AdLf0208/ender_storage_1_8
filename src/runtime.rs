@@ -103,6 +103,43 @@ impl Colour {
         let path = item.strip_prefix("minecraft:")?;
         Colour::from_name(path.strip_suffix("_dye")?)
     }
+
+    /// Mix two dyes for the colour-carrying grid recipe (upstream
+    /// `EnumColour.mix`): equal dyes keep themselves, white follows the three
+    /// carried 26.4.1 vanilla two-dye recipes (red→pink, blue→light_blue,
+    /// gray→light_gray), otherwise the closest dye to the two colours' RGB
+    /// average. The recipe itself refuses a mix equal to the incoming dye.
+    pub fn mix(self, other: Colour) -> Option<Colour> {
+        if self == other {
+            return Some(self);
+        }
+        let with_white = |colour: Colour| match colour {
+            Colour::Red => Colour::Pink,
+            Colour::Blue => Colour::LightBlue,
+            Colour::Gray => Colour::LightGray,
+            other => other,
+        };
+        if self == Colour::White {
+            return Some(with_white(other));
+        }
+        if other == Colour::White {
+            return Some(with_white(self));
+        }
+        let a = self.rgb();
+        let b = other.rgb();
+        let avg = [
+            (((a >> 16) & 0xff) + ((b >> 16) & 0xff)) as i32,
+            (((a >> 8) & 0xff) + ((b >> 8) & 0xff)) as i32,
+            ((a & 0xff) + (b & 0xff)) as i32,
+        ];
+        Colour::ALL.into_iter().min_by_key(|colour| {
+            let v = colour.rgb();
+            let d0 = (((v >> 16) & 0xff) as i32) * 2 - avg[0];
+            let d1 = (((v >> 8) & 0xff) as i32) * 2 - avg[1];
+            let d2 = ((v & 0xff) as i32) * 2 - avg[2];
+            d0 * d0 + d1 * d1 + d2 * d2
+        })
+    }
 }
 
 /// A frequency: the three wool colours, left to right, and the optional
@@ -255,6 +292,90 @@ impl Frequency {
             },
         }
     }
+}
+
+/// One cell of the 3x3 crafting grid for the colour-carrying `recolour_recipe`
+/// (upstream `ReColourRecipe.matches`/`assemble`, re-gated at ee172b7 where
+/// `prepare_item_craft_result` exposes the grid in row order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CraftCell {
+    Empty,
+    /// An ender chest, tank or pouch item with the frequency it carries.
+    Ender(Frequency),
+    Dye(Colour),
+    Other,
+}
+
+/// Upstream `ReColourRecipe` over a 3x3 crafting grid in row order (nine
+/// cells). `Some(frequency)` is the frequency the crafted item must carry;
+/// `None` means the grid does not match and the vanilla result stays as it was.
+///
+/// One ender item sits above the bottom row; dyes strictly above it set the
+/// left, middle or right band by column, mixing multiple dyes in one column;
+/// any other occupied cell invalidates the recipe. The owner is kept.
+pub fn recolour_craft(grid: &[CraftCell]) -> Option<Frequency> {
+    if grid.len() != 9 {
+        return None; // upstream canCraftInDimensions(3, 3)
+    }
+    let mut chest: Option<(usize, usize, Frequency)> = None;
+    for (i, cell) in grid.iter().enumerate() {
+        if let CraftCell::Ender(frequency) = *cell {
+            if chest.is_some() {
+                return None;
+            }
+            chest = Some((i % 3, i / 3, frequency));
+        }
+    }
+    let (cx, cy, frequency) = chest?;
+    if cy == 0 {
+        return None; // upstream `chest.y == 0` refusal
+    }
+    let mut bands: [Option<Colour>; 3] = [None, None, None];
+    for (i, cell) in grid.iter().enumerate() {
+        let (x, y) = (i % 3, i / 3);
+        if y >= cy {
+            if i != cy * 3 + cx && *cell != CraftCell::Empty {
+                return None;
+            }
+            continue;
+        }
+        match *cell {
+            CraftCell::Empty => {}
+            CraftCell::Dye(colour) => {
+                let band = if x == cx {
+                    1
+                } else if x < cx {
+                    0
+                } else {
+                    2
+                };
+                match bands[band] {
+                    Some(prev) => {
+                        let merged = prev.mix(colour)?;
+                        if merged == colour {
+                            return None; // upstream `merge == colour -> null`
+                        }
+                        bands[band] = Some(merged);
+                    }
+                    None => bands[band] = Some(colour),
+                }
+            }
+            _ => return None,
+        }
+    }
+    if bands.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = frequency;
+    for (band, colour) in [Band::Left, Band::Middle, Band::Right]
+        .into_iter()
+        .zip(bands)
+    {
+        if let Some(colour) = colour {
+            out = out.with(band, colour);
+        }
+    }
+    Some(out)
 }
 
 /// The chest menu's own name: the frequency in words - the owner uuid included
@@ -3060,5 +3181,198 @@ mod tank_tests {
             );
             last = value;
         }
+    }
+
+    // The colour-carrying grid recipe (upstream `ReColourRecipe`), re-gated at
+    // ee172b7 where `prepare_item_craft_result` finally exposes the grid.
+
+    #[test]
+    fn dye_mix_finds_the_closest_average_colour() {
+        assert_eq!(Colour::Red.mix(Colour::White), Some(Colour::Pink));
+        assert_eq!(Colour::Blue.mix(Colour::White), Some(Colour::LightBlue));
+        assert_eq!(Colour::Red.mix(Colour::Yellow), Some(Colour::Orange));
+        assert_eq!(Colour::Blue.mix(Colour::Green), Some(Colour::Gray));
+        assert_eq!(Colour::White.mix(Colour::White), Some(Colour::White));
+    }
+
+    #[test]
+    fn recolour_recipe_replaces_only_the_dye_columns_band() {
+        use CraftCell::*;
+        // Ender item at the middle, one blue dye directly above it: the middle
+        // band becomes blue, left and right stay as they were.
+        let grid = [
+            Empty,
+            Dye(Colour::Blue),
+            Empty,
+            Empty,
+            Ender(Frequency::new(Colour::Red, Colour::White, Colour::White)),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+        ];
+        assert_eq!(
+            recolour_craft(&grid),
+            Some(Frequency::new(Colour::Red, Colour::Blue, Colour::White))
+        );
+        // Left column dye changes the left band; right column changes the right.
+        let left = [
+            Dye(Colour::Green),
+            Empty,
+            Empty,
+            Empty,
+            Ender(Frequency::DEFAULT),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+        ];
+        assert_eq!(
+            recolour_craft(&left),
+            Some(Frequency::new(Colour::Green, Colour::White, Colour::White))
+        );
+        let right = [
+            Empty,
+            Empty,
+            Dye(Colour::Red),
+            Empty,
+            Ender(Frequency::DEFAULT),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+        ];
+        assert_eq!(
+            recolour_craft(&right),
+            Some(Frequency::new(Colour::White, Colour::White, Colour::Red))
+        );
+    }
+
+    #[test]
+    fn recolour_recipe_rejects_wrong_positions_and_extra_items() {
+        use CraftCell::*;
+        let start = Frequency::new(Colour::Red, Colour::White, Colour::White);
+        // A dye on the same row as, or below, the ender item is not a band dye.
+        let same_row = [
+            Empty,
+            Empty,
+            Empty,
+            Dye(Colour::Blue),
+            Ender(start),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+        ];
+        assert_eq!(recolour_craft(&same_row), None);
+        let bottom_row = [
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Ender(start),
+            Empty,
+            Empty,
+            Dye(Colour::Blue),
+            Empty,
+        ];
+        assert_eq!(recolour_craft(&bottom_row), None);
+        // Ender item in the top row has no row above it (`chest.y == 0`).
+        let no_row_above = [
+            Empty,
+            Ender(start),
+            Empty,
+            Empty,
+            Dye(Colour::Blue),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+        ];
+        assert_eq!(recolour_craft(&no_row_above), None);
+        // A bottom-row ender item does have two rows above it for dyes.
+        let bottom_chest = [
+            Empty,
+            Dye(Colour::Blue),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Ender(start),
+            Empty,
+        ];
+        assert_eq!(
+            recolour_craft(&bottom_chest),
+            Some(start.with(Band::Middle, Colour::Blue))
+        );
+        // Any unrelated item in the grid invalidates the recipe.
+        let extra = [
+            Empty,
+            Dye(Colour::Blue),
+            Empty,
+            Other,
+            Ender(start),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+        ];
+        assert_eq!(recolour_craft(&extra), None);
+        // Two ender items are not the one item the recipe re-colours.
+        let two = [
+            Empty,
+            Dye(Colour::Blue),
+            Empty,
+            Empty,
+            Ender(start),
+            Ender(start),
+            Empty,
+            Empty,
+            Empty,
+        ];
+        assert_eq!(recolour_craft(&two), None);
+        // Two dyes in the same column whose mix equals the second dye are refused
+        // (upstream `merge == colour -> null`).
+        let no_change_mix = [
+            Empty,
+            Dye(Colour::White),
+            Empty,
+            Empty,
+            Dye(Colour::Pink),
+            Empty,
+            Empty,
+            Empty,
+            Ender(start),
+        ];
+        assert_eq!(recolour_craft(&no_change_mix), None);
+        // Inventory's 2x2 grid cannot craft it (`canCraftInDimensions(3, 3)`).
+        assert_eq!(
+            recolour_craft(&[Empty, Dye(Colour::Blue), Empty, Ender(start)]),
+            None
+        );
+    }
+
+    #[test]
+    fn recolour_recipe_mixes_dyes_in_one_column_and_keeps_owner() {
+        use CraftCell::*;
+        // Red + yellow in the left column mix to orange; the owner is kept.
+        let owned = Frequency::new(Colour::Blue, Colour::White, Colour::Green)
+            .with_owner(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let grid = [
+            Dye(Colour::Red),
+            Empty,
+            Empty,
+            Dye(Colour::Yellow),
+            Empty,
+            Empty,
+            Empty,
+            Ender(owned),
+            Empty,
+        ];
+        assert_eq!(
+            recolour_craft(&grid),
+            Some(owned.with(Band::Left, Colour::Orange))
+        );
     }
 }
