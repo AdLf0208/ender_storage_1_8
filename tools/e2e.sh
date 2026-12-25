@@ -156,6 +156,8 @@
 # can fail; SELFTEST=craft flips the ender chest recipe result assertion,
 # SELFTEST=crafttank the ender tank one, and SELFTEST=craftpouch the pouch
 # recipe's result plus its menu assertion,
+# SELFTEST=craftrecolour flips the recolour recipe result and component
+# assertions, and SELFTEST=craftrecolourmix the multi-dye same-column mix ones,
 # SELFTEST=dialinvert flips the dial's frame-pair assertion instead
 # (it must FAIL too), SELFTEST=lid flips the chest lid's frame assertion,
 # SELFTEST=quickmove flips the 54-slot pouch quick-move assertion,
@@ -174,8 +176,8 @@
 set -euo pipefail
 export LC_ALL=C
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/enderstorage
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 # The SDK package (0.2.0) carries its own content and a native `.hmod` cannot load on an unmodded
 # game, so GAME must be a game the launcher built with this package:
 #   horizon-launcher native-build ports/enderstorage --instance <i> --trust-native-code
@@ -736,6 +738,24 @@ echo "== the colour-carrying grid recipe re-colours an ender pouch =="
 # craft_check.py asserts the crafted pouch's `enderstorage:frequency` component directly.
 python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" "$SELFTEST" "$SHOT_DIR" recolour ender_pouch \
     || fail "the carried recolour ender pouch recipe's in-game craft check failed"
+ctl command "clear @s" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s 0.5 64 3.5" >/dev/null
+ctl wait 4
+
+echo "== multi-dye same-column mixing re-colours an ender chest in a crafting table =="
+# A blue,white,white ender chest in the bottom-middle cell with red and yellow dye
+# in the two cells above it in the left column (left of the chest) mixes to orange
+# on the left band: the result slot 200 carries enderstorage:frequency =
+# orange,white,white. Two identical red dyes in that column merge to the same
+# colour (upstream refuses merge == colour), so the control reads an empty result.
+python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" "$SELFTEST" "$SHOT_DIR" recolourmix \
+    || fail "the multi-dye recolour mix's in-game craft check failed"
+ctl select enderstorage:ender_chest >/dev/null || fail "the mixed chest is not in the hotbar"
+ctl place 4 100 12 || fail "cannot place the mixed ender chest"
+ctl wait 6
+expect_info 4 100 12 "Ender Chest: orange / white / white"
+echo "  the crafted item placed a chest on the orange / white / white frequency"
+ctl command "execute in minecraft:the_end run setblock 4 100 12 minecraft:air" >/dev/null
 ctl command "clear @s" >/dev/null
 ctl command "execute in minecraft:the_end run tp @s 0.5 64 3.5" >/dev/null
 ctl wait 4

@@ -8,8 +8,8 @@
 set -euo pipefail
 export LC_ALL=C
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/enderstorage
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 GAME=${CONTROL_GAME:-${GAME:-}}
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-11cd443/horizon-ctl}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
